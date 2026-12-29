@@ -1,17 +1,25 @@
 import json
 import logging
 import os
+import random
+import time
 import unicodedata
 from difflib import get_close_matches
 from functools import lru_cache
+from http.client import HTTPException
 from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from core.cache import TTLCache
+from core.config import get_settings
+
 BASE_URL = "https://api.liteapi.travel/v3.0"
+BOOKING_URL = "https://book.liteapi.travel/v3.0"
 logger = logging.getLogger(__name__)
 
 # error codes LiteAPI documents for POST /hotels/rates
@@ -23,12 +31,39 @@ SUPPLIER_TIMEOUT = 4011
 CENT = Decimal("0.01")
 
 
+MAX_ATTEMPTS = 3
+RETRY_DELAY = 0.3  # seconds, doubled each time
+RATE_LIMIT_DELAY = 1.0  # the same, after HTTP 429
+
+# LiteAPI's own default; `limit` caps the hotels it looks at, not the ones available
+HOTELS_SEARCHED = 200
+# one details request each, so only the most promising affordable hotels get one
+MAX_DETAIL_LOOKUPS = 40
+DETAIL_WORKERS = 4  # LiteAPI answers 429 when asked too fast
+
+# names, stars and addresses hardly change; prices are never cached here
+_details_cache = TTLCache(ttl=24 * 3600, max_size=2000)
+
+
 class HotelSearchError(RuntimeError):
     """The provider failed, so there is nothing to recommend."""
 
-    def __init__(self, kind: str, message: str) -> None:
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        code=None,
+        http_status: int | None = None,
+        rate_limited: bool = False,
+    ) -> None:
         super().__init__(message)
+        self.rate_limited = rate_limited
         self.kind = kind
+        self.retryable = retryable
+        self.code = code
+        self.http_status = http_status
 
 
 def _error_kind(code, http_status: int | None = None) -> str:
@@ -47,15 +82,49 @@ def _error_body(exc: HTTPError) -> dict:
     return error if isinstance(error, dict) else {}
 
 
+def liteapi_key() -> str | None:
+    # os.environ first, so a key exported by a script still wins over .env
+    return os.environ.get("LITEAPI_KEY") or get_settings().liteapi_key
+
+
 def call_liteapi(path, body=None):
-    api_key = os.environ.get("LITEAPI_KEY")
+    api_key = liteapi_key()
 
     if not api_key:
         raise HotelSearchError(
             "provider",
-            "LITEAPI_KEY is missing."
+            "LITEAPI_KEY is missing. Set it in your .env file."
         )
 
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            return _request_liteapi(path, body, api_key)
+
+        except HotelSearchError as exc:
+            # a search changes nothing at LiteAPI, so it is safe to send again
+            if not exc.retryable or attempt == MAX_ATTEMPTS - 1:
+                raise
+
+            logger.info("retrying LiteAPI %s: %s", path, exc)
+            delay = RATE_LIMIT_DELAY if exc.rate_limited else RETRY_DELAY
+            time.sleep(delay * 2 ** attempt * random.uniform(0.5, 1.5))
+
+
+def call_booking_api(path, body=None, *, method=None, timeout=30):
+    """One call to the booking host. Never repeated here: a second one could book twice."""
+    api_key = liteapi_key()
+
+    if not api_key:
+        raise HotelSearchError("provider", "LITEAPI_KEY is missing. Set it in your .env file.")
+
+    return _request_liteapi(
+        path, body, api_key, base_url=BOOKING_URL, method=method, timeout=timeout
+    )
+
+
+def _request_liteapi(
+    path, body, api_key: str, *, base_url=BASE_URL, method=None, timeout=30
+):
     headers = {
         "Accept": "application/json",
         "X-API-Key": api_key,
@@ -65,14 +134,15 @@ def call_liteapi(path, body=None):
         headers["Content-Type"] = "application/json"
 
     request = Request(
-        BASE_URL + path,
+        base_url + path,
         data=json.dumps(body).encode("utf-8")
         if body is not None else None,
         headers=headers,
+        method=method,
     )
 
     try:
-        with urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=timeout) as response:
             return json.load(response, parse_float=Decimal)
 
     except HTTPError as exc:
@@ -81,24 +151,31 @@ def call_liteapi(path, body=None):
             _error_kind(error.get("code"), exc.code),
             f"LiteAPI answered HTTP {exc.code} "
             f"(code {error.get('code')}) on {path}",
+            retryable=exc.code in (429, 500, 502, 503),
+            code=error.get("code"),
+            http_status=exc.code,
+            rate_limited=exc.code == 429,
         ) from exc
 
     except TimeoutError as exc:
+        # already waited long enough; don't make the traveller wait again
         raise HotelSearchError(
             "timeout",
             f"LiteAPI timed out on {path}"
         ) from exc
 
     except URLError as exc:
-        kind = (
-            "timeout"
-            if isinstance(exc.reason, TimeoutError)
-            else "provider"
-        )
-
+        timed_out = isinstance(exc.reason, TimeoutError)
         raise HotelSearchError(
-            kind,
-            f"Could not reach LiteAPI on {path}"
+            "timeout" if timed_out else "provider",
+            f"Could not reach LiteAPI on {path}",
+            retryable=not timed_out,
+        ) from exc
+
+    except (HTTPException, ConnectionError) as exc:
+        raise HotelSearchError(
+            "provider",
+            f"LiteAPI closed the connection on {path}"
         ) from exc
 
     except ValueError as exc:
@@ -244,6 +321,13 @@ def resolve_city(country_code: str, city: str) -> str:
     if len(matches) == 1:
         return next(iter(matches.values()))
 
+    # "New York City" is listed as "New York"
+    if not matches and simple.endswith(" city"):
+        matches = folded.get(simple.removesuffix(" city"), {})
+
+        if len(matches) == 1:
+            return next(iter(matches.values()))
+
     if matches:
         choices = list(matches.values())[:3]
 
@@ -306,6 +390,7 @@ class HotelSearchOutcome:
     verified: int = 0
     unverified: int = 0
     partial: int = 0
+    missing_details: int = 0  # affordable, but the details request failed
 
     @property
     def no_availability(self) -> bool:
@@ -526,6 +611,24 @@ def evaluate_offer(
     )
 
 
+def _coordinate(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hotel_coordinates(details: dict) -> tuple[float | None, float | None]:
+    location = details.get("location") if isinstance(details.get("location"), dict) else {}
+    lat = _coordinate(location.get("latitude", details.get("latitude")))
+    lon = _coordinate(location.get("longitude", details.get("longitude")))
+    if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None, None
+    return lat, lon
+
+
 def find_hotels(
     search_request,
     *,
@@ -621,15 +724,19 @@ def find_hotels(
             for offer in offers
         ]
 
-        totals = [
-            check.total
-            for check in checks
+        complete = [
+            (check.total, offer.get("offerId"))
+            for check, offer in zip(checks, offers)
             if check.status == "complete"
         ]
 
-        if totals:
+        if complete:
             outcome.verified += 1
-            priced.append((hotel_id, min(totals)))
+            total, offer_id = min(complete, key=lambda item: item[0])
+            # the price shown and the offer that gets booked must belong together
+            priced.append(
+                (hotel_id, total, offer_id if isinstance(offer_id, str) and offer_id else None)
+            )
 
         elif any(
             check.status == "unverified"
@@ -652,42 +759,33 @@ def find_hotels(
         else:
             outcome.partial += 1
 
-    hotels = []
-    failed_lookups = 0
+    # check the price first: it needs no extra request
+    affordable = [item for item in priced if item[1] <= budget]
+    ratings = _listed_ratings(rates_response)
+    affordable.sort(key=lambda item: (-ratings.get(item[0], Decimal(0)), item[1]))
 
-    for hotel_id, stay_total in priced:
-        query = urlencode({"hotelId": hotel_id})
-
-        try:
-            details = call_liteapi(
-                f"/data/hotel?{query}"
-            )["data"]
-
-        except (OSError, RuntimeError):
-            failed_lookups += 1
-
-            logger.warning(
-                "Could not fetch details for hotel %s",
-                hotel_id,
-                exc_info=True,
-            )
-
-            continue
-
-        hotels.append({
-            "hotel_id": hotel_id,
-            "name": details["name"],
-            "stars": details.get("starRating"),
-            "guest_score": details.get("rating"),
-            "stay_total": stay_total,
-            "currency": currency,
-        })
-
-    if failed_lookups and not hotels:
-        raise HotelSearchError(
-            "provider",
-            "LiteAPI hotel details lookups failed."
+    if len(affordable) > MAX_DETAIL_LOOKUPS:
+        logger.info(
+            "checking details for %d of %d affordable hotels",
+            MAX_DETAIL_LOOKUPS,
+            len(affordable),
         )
+        affordable = affordable[:MAX_DETAIL_LOOKUPS]
+
+    hotels = []
+
+    if affordable:
+        with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
+            found = pool.map(lambda item: _hotel_record(*item, currency), affordable)
+            hotels = [hotel for hotel in found if hotel is not None]
+
+        outcome.missing_details = len(affordable) - len(hotels)
+
+        if not hotels:
+            raise HotelSearchError(
+                "provider",
+                "LiteAPI hotel details lookups failed."
+            )
 
     outcome.hotels = recommend_hotels(
         hotels,
@@ -697,6 +795,74 @@ def find_hotels(
     )
 
     return outcome
+
+
+def _listed_ratings(rates_response: dict) -> dict[str, Decimal]:
+    """Guest ratings that came with the rates; only used to decide who to look up first."""
+    listed = rates_response.get("hotels")
+    ratings = {}
+
+    for hotel in listed if isinstance(listed, list) else []:
+        if isinstance(hotel, dict) and isinstance(hotel.get("id"), str):
+            ratings[hotel["id"]] = _amount(hotel.get("rating")) or Decimal(0)
+
+    return ratings
+
+
+def _stars(value) -> float | None:
+    stars = _amount(value)
+    return float(stars) if stars is not None and 0 < stars <= 5 else None
+
+
+def hotel_details(hotel_id: str) -> dict:
+    cached = _details_cache.get(hotel_id)
+
+    if cached is not None:
+        return cached
+
+    query = urlencode({"hotelId": hotel_id})
+    response = call_liteapi(f"/data/hotel?{query}")
+    details = response.get("data") if isinstance(response, dict) else None
+
+    if not isinstance(details, dict):
+        raise HotelSearchError("provider", "LiteAPI sent no hotel details.")
+
+    _details_cache.set(hotel_id, details)
+    return details
+
+
+def _hotel_record(
+    hotel_id: str, stay_total: Decimal, offer_id: str | None, currency: str
+) -> dict | None:
+    """One hotel ready to show, or None so a bad record never costs the other hotels."""
+    try:
+        details = hotel_details(hotel_id)
+
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("Could not fetch details for hotel %s", hotel_id, exc_info=True)
+        return None
+
+    name = details.get("name")
+
+    if not isinstance(name, str) or not name.strip():
+        logger.warning("left out hotel %s: it has no name", hotel_id)
+        return None
+
+    address = details.get("address")
+    latitude, longitude = _hotel_coordinates(details)
+
+    return {
+        "hotel_id": hotel_id,
+        "name": name.strip(),
+        "stars": _stars(details.get("starRating")),
+        "guest_score": _amount(details.get("rating")),
+        "stay_total": stay_total,
+        "currency": currency,
+        "address": address if isinstance(address, str) else None,
+        "latitude": latitude,
+        "longitude": longitude,
+        "offer_id": offer_id,
+    }
 
 
 def recommend_hotels(

@@ -892,7 +892,11 @@ def test_six_adults_in_three_rooms_through_chat(ny_chat, liteapi):
             "stars",
             "guest_score",
             "stay_total",
-            "currency"
+            "currency",
+            "address",
+            "latitude",
+            "longitude",
+            "offer_id",
         }
     ]
 
