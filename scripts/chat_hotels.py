@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import uuid
 import warnings
 
@@ -30,7 +31,9 @@ def display_hotels(hotels):
             hotel = hotel.model_dump()
 
         print(f"\n{index}. {hotel['name']}")
+
         print(f"   Stars: {hotel['stars']}")
+
         print(f"   Review score: {hotel['guest_score']}")
 
         print(
@@ -38,6 +41,14 @@ def display_hotels(hotels):
             f"{float(hotel['stay_total']):,.2f} "
             f"{hotel['currency']}"
         )
+
+        if hotel.get("address"):
+            print(f"   Address: {hotel['address']}")
+
+        reason = hotel.get("recommendation_reason")
+
+        if reason:
+            print(f"   Why recommended: {reason}")
 
     print("\n" + "=" * 65)
 
@@ -51,6 +62,16 @@ async def main():
 
     print(f"Ollama model: {settings.ollama_model}")
     print(f"Ollama timeout: {settings.ollama_timeout}")
+
+    print(
+        f"AI hotel reranker enabled: "
+        f"{settings.enable_hotel_reranker}"
+    )
+
+    print(
+        f"AI reranker timeout: "
+        f"{settings.hotel_reranker_timeout} seconds"
+    )
 
     if not os.getenv("LITEAPI_KEY"):
         print("ERROR: LITEAPI_KEY is missing from .env")
@@ -84,6 +105,8 @@ async def main():
         try:
             print("\nProcessing...")
 
+            start = time.perf_counter()
+
             request = ChatRequest(
                 session_id=session_id,
                 message=message,
@@ -91,9 +114,16 @@ async def main():
 
             response = await service.handle(request)
 
+            elapsed = time.perf_counter() - start
+
             print(f"\nAgent: {response.reply}")
 
             print(f"\nStatus: {response.status}")
+
+            print(
+                f"Total response time: "
+                f"{elapsed:.2f} seconds"
+            )
 
             if response.trip_spec is not None:
                 print("\nCurrent trip information:")
@@ -107,6 +137,18 @@ async def main():
                         print(f"  {key}: {value}")
 
             if response.hotels:
+
+                personalized = sum(
+                    1
+                    for hotel in response.hotels
+                    if hotel.recommendation_reason
+                )
+
+                print(
+                    f"\nHotels with AI supporting evidence: "
+                    f"{personalized}"
+                )
+
                 display_hotels(response.hotels)
 
         except Exception as exc:

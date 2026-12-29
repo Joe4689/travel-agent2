@@ -24,6 +24,7 @@ from services.hotel_recommendations import (
     room_occupancies,
 )
 from services.llm_client import OllamaClient
+from services.hotel_reranker import rerank_hotels
 from services.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -197,16 +198,31 @@ def search_reply(outcome: HotelSearchOutcome, spec: TripSpec) -> str:
 
 
 class ChatService:
-    def __init__(self, graph, store: SessionStore | None = None) -> None:
+    def __init__(
+        self,
+        graph,
+        store: SessionStore | None = None,
+        *,
+        reranker_client: OllamaClient | None = None,
+        reranker_timeout: float = 30.0,
+    ) -> None:
+
         self.graph = graph
         self.store = store
+
+        # AI hotel reranker configuration
+        self._reranker = reranker_client
+        self._reranker_timeout = reranker_timeout
 
         # one lock per session; a lock goes away once nobody holds it
         self._locks: WeakValueDictionary[str, asyncio.Lock] = (
             WeakValueDictionary()
         )
 
-        self._searches = TTLCache(ttl=SEARCH_CACHE_SECONDS, max_size=200)
+        self._searches = TTLCache(
+            ttl=SEARCH_CACHE_SECONDS,
+            max_size=200
+        )
 
     async def handle(
         self,
@@ -291,6 +307,46 @@ class ChatService:
         self._searches.discard_if(
             lambda outcome: any(h.get("offer_id") == offer_id for h in outcome.hotels)
         )
+
+    async def _personalize(self, hotels: list[dict], interests: list[str]) -> list[dict]:
+        """Rank verified offers for this traveller without changing cached results."""
+        if self._reranker is None or not interests or len(hotels) < 2:
+            return hotels
+
+        try:
+            async with asyncio.timeout(self._reranker_timeout):
+                ids = list(dict.fromkeys(h["hotel_id"] for h in hotels[:10]))
+                rows = await asyncio.gather(
+                    *(asyncio.to_thread(hotel_recommendations.hotel_details, key)
+                      for key in ids),
+                    return_exceptions=True,
+                )
+                details = {
+                    key: row for key, row in zip(ids, rows)
+                    if isinstance(row, dict)
+                }
+
+                result = await rerank_hotels(
+                    hotels=hotels,
+                    interests=interests,
+                    details_by_id=details,
+                    client=self._reranker,
+                    timeout=self._reranker_timeout,
+                )
+                logger.info("Hotel reranking status: %s", result.status)
+                if result.status == "reranked":
+                    return [
+                        {**hotel, "recommendation_reason": reason}
+                        for hotel, reason in zip(
+                            result.hotels, result.evidence, strict=True
+                        )
+                    ]
+        except TimeoutError:
+            logger.warning("Hotel personalization timed out, using original offers")
+        except Exception:
+            logger.exception("Hotel personalization failed, using original offers")
+
+        return hotels
 
     async def _answer(
         self,
@@ -464,7 +520,7 @@ class ChatService:
                     reply = SEARCH_FAILED_REPLIES["provider"]
 
                 else:
-                    hotels = outcome.hotels
+                    hotels = await self._personalize(outcome.hotels, spec.interests)
                     reply = search_reply(outcome, spec)
 
         return ChatResponse(
@@ -481,7 +537,10 @@ def build_chat_service(
 ) -> ChatService:
     store = store or SessionStore(ttl_seconds=settings.chat_ttl_days * 24 * 3600)
 
+    client = OllamaClient(settings)
     return ChatService(
-        build_graph(OllamaClient(settings), checkpointer=store.saver),
-        store
+        build_graph(client, checkpointer=store.saver),
+        store,
+        reranker_client=client if settings.enable_hotel_reranker else None,
+        reranker_timeout=settings.hotel_reranker_timeout,
     )
