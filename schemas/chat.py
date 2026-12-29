@@ -13,6 +13,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     user_id: str | None = Field(default=None, max_length=100)
 
+
 class HotelRecommendation(BaseModel):
     hotel_id: str
     name: str
@@ -23,8 +24,13 @@ class HotelRecommendation(BaseModel):
     address: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+
     # what POST /bookings/quote needs; null when this stay cannot be booked here
     offer_id: str | None = None
+
+    # Supporting evidence selected by the AI hotel reranker
+    recommendation_reason: str | None = None
+
 
 class ChatResponse(BaseModel):
     reply: str

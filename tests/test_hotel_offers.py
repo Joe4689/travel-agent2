@@ -897,8 +897,11 @@ def test_six_adults_in_three_rooms_through_chat(ny_chat, liteapi):
             "latitude",
             "longitude",
             "offer_id",
+            "recommendation_reason",
         }
     ]
+
+    assert body["hotels"][0]["recommendation_reason"] is None
 
     assert Decimal(
         body["hotels"][0]["stay_total"]
