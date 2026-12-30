@@ -20,6 +20,40 @@ EXAMPLES = json.loads((PROMPTS_DIR / f"{PROMPT_VERSION}_examples.json").read_tex
 SCHEMA = Extraction.model_json_schema()
 HISTORY_TURNS = 2
 
+
+def short_schema(node: Any) -> Any:
+    """The schema without titles, defaults and "or null", which only fill the context window."""
+    if isinstance(node, list):
+        return [short_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    options = [o for o in node.get("anyOf", []) if o != {"type": "null"}]
+    if len(options) == 1:
+        return short_schema(options[0])
+    return {
+        key: {name: short_schema(value) for name, value in item.items()}
+        if key in ("properties", "$defs")
+        else short_schema(item)
+        for key, item in node.items()
+        if key not in ("title", "default", "description", "additionalProperties")
+    }
+
+
+def prompt_schema() -> str:
+    schema = short_schema(SCHEMA)
+    text = json.dumps(schema)
+    # the long lists of names appear twice, so write each one once
+    for name, values in (("FieldName", get_args(FieldName)), ("Interest", get_args(Interest))):
+        listed = {"enum": list(values), "type": "string"}
+        text = text.replace(json.dumps(listed), json.dumps({"$ref": f"#/$defs/{name}"}))
+        schema["$defs"][name] = listed
+    short = json.loads(text)
+    short["$defs"] = {**{n: schema["$defs"][n] for n in ("FieldName", "Interest")}, **short["$defs"]}
+    return json.dumps(short)
+
+
+PROMPT_SCHEMA = prompt_schema()
+
 MESSAGE_TYPES = get_args(Extraction.model_fields["message_type"].annotation)
 NESTED_BY_MISTAKE = ("interests_add", "interests_remove", "unclear", "conflicts", "side_question")
 NUMBER_FIELDS = (
@@ -77,7 +111,10 @@ def build_messages(
     history: Sequence[dict[str, str]] = (),
 ) -> list[dict[str, str]]:
     known = spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
-    recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-HISTORY_TURNS:])
+    recent = "\n".join(
+        f"{m['role']}: {m['content']}" for m in history[-HISTORY_TURNS:]
+        if m["content"] != last_question  # already in the prompt
+    )
 
     system = PROMPT.substitute(
         today=today.strftime("%A %d %B %Y"),
@@ -85,7 +122,7 @@ def build_messages(
         trip_spec=json.dumps(known) if known else "nothing yet",
         last_question=last_question or "none",
         history=recent or "none",
-        schema=json.dumps(SCHEMA),
+        schema=PROMPT_SCHEMA,
     )
     return [
         {"role": "system", "content": system},
@@ -173,7 +210,8 @@ def parse_extraction(raw: str) -> Extraction:
         side_question=side_question,
     )
     if dropped:
-        logger.info("ignored invalid parts of the model's answer: %s", ", ".join(dropped))
+        # names only: the values are personal
+        logger.info("ignored invalid parts of the model's answer: %s", ", ".join(d.split("=")[0] for d in dropped))
     return extraction
 
 
@@ -200,7 +238,7 @@ async def extract(
         try:
             return parse_extraction(raw)
         except ValueError as exc:  # broken JSON or a ValidationError
-            logger.warning("invalid extraction (attempt %d): %s", attempt, exc)
+            logger.warning("invalid extraction (attempt %d): %s", attempt, type(exc).__name__)
             messages = messages + [
                 {"role": "assistant", "content": raw},
                 {

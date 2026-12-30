@@ -17,6 +17,7 @@ from schemas.booking import Stay
 from services.booking_service import GIVE_UP_AFTER
 from services.booking_store import QUOTE_TTL, open_booking_store
 from services.hotel_recommendations import HotelSearchOutcome, find_hotels
+from tests.fakes import sign_up
 from tests.test_hotel_offers import details, fee, liteapi, offer, rate, search_request  # noqa: F401
 
 STEVE = {"first_name": "Steve", "last_name": "Doe"}
@@ -108,6 +109,7 @@ def server(monkeypatch):
 @pytest.fixture
 def web(chat_service, server):
     with TestClient(create_app(chat_service, settings=Settings(BOOKING_LIMIT_PER_MINUTE=100))) as c:
+        sign_up(c)
         yield c
 
 
@@ -231,15 +233,20 @@ def test_bad_details_are_refused_before_booking(web, server, changes):
     assert server.count("POST", "/v3.0/rates/book") == 0
 
 
-def test_other_browsers_cannot_see_or_use_a_booking(web, server):
+def test_other_travellers_cannot_see_or_use_a_booking(web, server):
+    sign_up(web, "first@example.com")
     quote = get_quote(web)
     path = "/bookings/" + book(web, quote).json()["booking_id"]
     unused = get_quote(web)
-    web.cookies.clear()
+    sign_up(web, "another@example.com")
     assert book(web, unused).status_code == 404
     assert web.get(path).status_code == 404
     assert web.post(path + "/cancel").status_code == 404
     assert web.get("/bookings").json() == []
+    # logging in again, in any browser, brings it back
+    web.cookies.clear()
+    web.post("/auth/login", json={"email": "first@example.com", "password": "blue-ferry-42"})
+    assert web.get("/bookings").json()[0]["status"] == "confirmed"
 
 
 @pytest.mark.parametrize("lost", [
@@ -319,21 +326,21 @@ def test_cancelling_problems(web, server):
     assert (answer["status"], answer["cancellation_fee"]) == ("cancelled", None)
 
 
-def test_access_key_limit_and_long_cookie(chat_service, server):
+def test_access_key_and_limit(chat_service, server):
     settings = Settings(API_ACCESS_KEY="k", BOOKING_LIMIT_PER_MINUTE=1)
     with TestClient(create_app(chat_service, settings=settings)) as client:
+        sign_up(client, headers={"X-API-Key": "k"})
         assert client.get("/bookings").status_code == 401
         client.app.state.rate_limiter = RateLimiter()
-        answer = client.get("/bookings", headers={"X-API-Key": "k"})
-        assert "max-age=34560000" in answer.headers["set-cookie"].lower()
+        assert client.get("/bookings", headers={"X-API-Key": "k"}).status_code == 200
         assert client.get("/bookings", headers={"X-API-Key": "k"}).status_code == 429
 
 
-def test_the_browser_that_chatted_keeps_its_cookie(web):
+def test_chatting_and_booking_keep_the_login(web):
+    before = web.cookies["travel_login"]
     web.post("/chat", json={"session_id": "session_1", "message": "hi"})
-    before = web.cookies["travel_client"]
     web.get("/bookings")
-    assert web.cookies["travel_client"] == before
+    assert web.cookies["travel_login"] == before
 
 
 async def test_bookings_survive_a_restart_and_only_one_process_wins(tmp_path):

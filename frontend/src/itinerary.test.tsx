@@ -1,10 +1,10 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from './App'
-import { hotel, rome } from './testData'
+import { hotel, rome, user } from './testData'
 
 const other = { ...hotel, hotel_id: 'h2', name: 'Beta', latitude: null, longitude: null }
-const session = { id: 'session-1', turns: [{ message: 'yes', reply: 'Confirmed.' }], trip: rome, status: 'confirmed', hotels: [hotel, other], selectedHotelId: 'h1' }
+const session = { id: 'session-1', userId: 'u1', turns: [{ message: 'yes', reply: 'Confirmed.' }], trip: rome, status: 'confirmed', hotels: [hotel, other], selectedHotelId: 'h1' }
 
 function leg(minutes: number | null, meters: number | null) {
   return { from_place: 'a', to_place: 'b', walk_distance_meters: meters, walk_time_minutes: minutes, drive_distance_meters: meters, drive_time_minutes: minutes && 5, recommended_mode: null }
@@ -35,10 +35,16 @@ function planAnswer(changes: object = {}) {
 
 const plan = vi.fn<(body: unknown) => Response | Promise<Response>>()
 
-function open(changes: object = {}, page = 'itinerary') {
+/** The app of a logged-in traveler, once the backend has said who that is. */
+async function show() {
+  const view = render(<App />)
+  await waitFor(() => { if (screen.queryByText('Checking your login…')) throw new Error('still checking') })
+  return view
+}
+async function open(changes: object = {}, page = 'itinerary') {
   sessionStorage.setItem('travel-planner-session', JSON.stringify({ ...session, ...changes }))
   window.location.hash = page
-  return render(<App />)
+  return await show()
 }
 const create = () => fireEvent.click(screen.getByRole('button', { name: 'Create my itinerary' }))
 const day = async (number: number) => within(await screen.findByRole('article', { name: 'Day ' + number }))
@@ -51,7 +57,8 @@ beforeEach(() => {
   plan.mockReset().mockImplementation(() => planAnswer())
   vi.stubGlobal('scrollTo', vi.fn())
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) =>
-    url === '/api/plan' ? plan(JSON.parse(String(init?.body))) : Response.json({ status: 'ok' })))
+    url === '/api/plan' ? plan(JSON.parse(String(init?.body))) :
+      url === '/api/auth/session' ? Response.json({ user }) : Response.json({ status: 'ok' })))
 })
 afterEach(() => {
   cleanup()
@@ -60,7 +67,7 @@ afterEach(() => {
 
 describe('creating an itinerary', () => {
   it('sends the trip and the hotel only when asked', async () => {
-    open()
+    await open()
     expect(plan).not.toHaveBeenCalled()
     create()
     await day(1)
@@ -71,7 +78,7 @@ describe('creating an itinerary', () => {
   })
 
   it('uses the country without a city, and the hotel name without coordinates', async () => {
-    open({ trip: { ...rome, region: null }, selectedHotelId: 'h2' })
+    await open({ trip: { ...rome, region: null }, selectedHotelId: 'h2' })
     create()
     await day(1)
     expect(plan).toHaveBeenCalledWith(expect.objectContaining({ city: 'Italy', country: 'Italy', hotel_name: 'Beta', latitude: null, longitude: null }))
@@ -80,7 +87,7 @@ describe('creating an itinerary', () => {
   it('shows that it is loading, also after visiting another page, and asks once', async () => {
     let finish = (_: Response) => {}
     plan.mockReturnValue(new Promise(resolve => { finish = resolve }))
-    open()
+    await open()
     create()
     expect(screen.getByRole('status').textContent).toContain('Creating your itinerary…')
     expect(screen.queryByRole('button', { name: 'Create my itinerary' })).toBeNull()
@@ -96,7 +103,7 @@ describe('creating an itinerary', () => {
   it('ignores an answer for a hotel that is no longer selected', async () => {
     const answers: Array<(response: Response) => void> = []
     plan.mockImplementation(() => new Promise(resolve => answers.push(resolve)))
-    open()
+    await open()
     create()
     await go('hotels')
     fireEvent.click(screen.getByRole('button', { name: 'Select stay' }))
@@ -110,7 +117,7 @@ describe('creating an itinerary', () => {
 
 describe('the plan', () => {
   it('shows each stop with its details and travel times', async () => {
-    open()
+    await open()
     create()
     const first = await day(1)
     expect(screen.getByText('Starting from Alpha each day.')).toBeTruthy()
@@ -127,7 +134,7 @@ describe('the plan', () => {
   })
 
   it('never links to an address that is not a website', async () => {
-    open()
+    await open()
     create()
     const [, lunch] = (await day(1)).getAllByRole('listitem')
     expect(within(lunch).queryByRole('link')).toBeNull()
@@ -137,7 +144,7 @@ describe('the plan', () => {
   it('explains a partial plan and shows the gaps as free time', async () => {
     const warning = 'There weren\'t enough open places nearby to fill 1 of 4 days (day 2).'
     plan.mockImplementation(() => planAnswer({ status: 'partial', warnings: [warning] }))
-    open()
+    await open()
     create()
     const second = await day(2)
     expect(second.getAllByText('Free time')).toHaveLength(3)
@@ -149,7 +156,7 @@ describe('the plan', () => {
 
   it('shows a warning about a complete plan without calling it partial', async () => {
     plan.mockImplementation(() => planAnswer({ warnings: ['The famous sights may be missing.'] }))
-    open()
+    await open()
     create()
     expect(await screen.findByText('The famous sights may be missing.')).toBeTruthy()
     expect(screen.queryByText('Some days have free time')).toBeNull()
@@ -158,11 +165,11 @@ describe('the plan', () => {
 
 describe('keeping the plan', () => {
   it('survives a page refresh without a new request', async () => {
-    const page = open()
+    const page = await open()
     create()
     await day(1)
     page.unmount()
-    render(<App />)
+    await show()
     expect((await day(1)).getByText('Colosseum')).toBeTruthy()
     expect(plan).toHaveBeenCalledTimes(1)
     await go('overview')
@@ -170,7 +177,7 @@ describe('keeping the plan', () => {
   })
 
   it('is hidden for another hotel, and back for the same one', async () => {
-    open()
+    await open()
     create()
     await day(1)
     await go('hotels')
@@ -186,12 +193,12 @@ describe('keeping the plan', () => {
   })
 
   it('is hidden after the trip changed', async () => {
-    const page = open()
+    const page = await open()
     create()
     await day(1)
     page.unmount()
     const saved = JSON.parse(sessionStorage.getItem('travel-planner-session')!)
-    open({ ...saved, trip: { ...rome, num_days: 3 } })
+    await open({ ...saved, trip: { ...rome, num_days: 3 } })
     expect(screen.getByRole('button', { name: 'Create my itinerary' })).toBeTruthy()
     expect(screen.queryByRole('article')).toBeNull()
   })
@@ -206,7 +213,7 @@ describe('failures', () => {
     ['no connection', () => Promise.reject(new TypeError('Failed to fetch')), /Could not reach the travel planner/],
   ])('explains %s and can try again', async (_, answer, message) => {
     plan.mockImplementationOnce(answer)
-    open()
+    await open()
     create()
     expect((await screen.findByRole('alert')).textContent).toMatch(message)
     expect(document.body.textContent).not.toContain('GEOAPIFY_API_KEY')
@@ -222,8 +229,8 @@ describe('before an itinerary is possible', () => {
     ['an unconfirmed trip', { status: 'collecting' }, 'Confirm your trip first', '#planner'],
     ['no hotel', { selectedHotelId: undefined }, 'Select a hotel first', '#hotels'],
     ['15 days', { trip: { ...rome, num_days: 15 } }, 'Itineraries cover up to 14 days', '#planner'],
-  ])('points to the missing step with %s', (_, changes, title, link) => {
-    open(changes)
+  ])('points to the missing step with %s', async (_, changes, title, link) => {
+    await open(changes)
     const page = within(screen.getByRole('main'))
     expect(page.getByRole('heading', { name: title })).toBeTruthy()
     expect(page.getByRole('link').getAttribute('href')).toBe(link)
@@ -232,7 +239,7 @@ describe('before an itinerary is possible', () => {
   })
 
   it('allows a trip of exactly 14 days', async () => {
-    open({ trip: { ...rome, num_days: 14 } })
+    await open({ trip: { ...rome, num_days: 14 } })
     create()
     await day(1)
     expect(plan).toHaveBeenCalledWith(expect.objectContaining({ num_days: 14 }))

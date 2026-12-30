@@ -9,12 +9,14 @@ from api.v1.plan import test_router
 from core.config import Settings, get_settings
 from core.exceptions import register_exception_handlers
 from core.logging import configure_logging
-from core.security import RateLimiter
+from core.security import DAY, RateLimiter
+from services.auth_service import AuthService
 from services.booking_service import BookingService
 from services.booking_store import open_booking_store
 from services.chat_service import ChatService, build_chat_service
 from services.place_recommendations import GeoapifyPlanService, build_plan_service
 from services.session_store import open_sqlite_store, sqlite_path
+from services.user_store import open_user_store
 
 logger = logging.getLogger(__name__)
 
@@ -31,22 +33,30 @@ def create_app(
     if use_database:
         sqlite_path(settings.database_url)  # a wrong URL should stop the app here, not mid-chat
 
+    login_seconds = settings.login_days * DAY
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not settings.api_access_key:
             logger.warning("API_ACCESS_KEY is not set, so anyone who can reach this API can use it.")
         if not use_database:
             if chat_service is None:
-                logger.warning("DATABASE_URL is not set, so chats and bookings are lost when the app restarts.")
-            async with open_booking_store(None) as bookings:
+                logger.warning(
+                    "DATABASE_URL is not set, so accounts, chats and bookings are lost "
+                    "when the app restarts."
+                )
+            async with open_booking_store(None) as bookings, open_user_store(None) as users:
                 app.state.booking_service = BookingService(bookings)
+                app.state.auth_service = AuthService(users, login_seconds)
                 yield
             return
         ttl = settings.chat_ttl_days * 24 * 3600
         async with (
             open_sqlite_store(settings.database_url, ttl) as store,
             open_booking_store(settings.database_url) as bookings,
+            open_user_store(settings.database_url) as users,
         ):
+            app.state.auth_service = AuthService(users, login_seconds)
             app.state.chat_service = build_chat_service(settings, store)
             app.state.booking_service = BookingService(bookings)
             yield

@@ -8,6 +8,18 @@ from core.config import Settings
 from core.exceptions import LLMClientError
 
 
+def _ollama_error(exc: Exception) -> str:
+    """Ollama's own explanation, such as "model 'x' not found", or "" if it sent none."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return ""
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, str) else ""
+
+
 class OllamaClient:
     """Small transport-only client for Ollama; prompts and agent logic stay elsewhere."""
 
@@ -56,9 +68,14 @@ class OllamaClient:
                     response.raise_for_status()
                     data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            # timeouts have an empty message, so add the type
+            # timeouts have an empty message, so add the type; a missing model is a 404,
+            # which looks like a wrong URL without Ollama's explanation. That goes first,
+            # because httpx's own text runs over two lines
+            reason = _ollama_error(exc)
             raise LLMClientError(
-                f"Unable to get structured chat output: {type(exc).__name__}: {exc}"
+                "Unable to get structured chat output: "
+                + (f"Ollama says: {reason}. " if reason else "")
+                + f"{type(exc).__name__}: {exc}"
             ) from exc
         message = data.get("message") if isinstance(data, dict) else None
         content = message.get("content") if isinstance(message, dict) else None

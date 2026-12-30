@@ -12,7 +12,7 @@ import pytest
 
 import services.chat_service as chat_service
 import services.hotel_recommendations as hotel_api
-from agents.reply import QUESTIONS, ROOMS_QUESTION
+from agents.reply import ROOMS_QUESTION
 from services.chat_service import ROOMS_NEEDED_REPLY, SEARCH_FAILED_REPLIES
 from services.hotel_recommendations import (
     HotelSearchError,
@@ -1005,7 +1005,7 @@ def test_no_group_availability_is_said_plainly(ny_chat, liteapi):
 
     assert body["reply"] == (
         "Trip confirmed. I found no hotels with availability for 3 rooms, 2 adults each "
-        "on these dates."
+        "on these dates. You could try other dates, another room split or a nearby city."
     )
 
 
@@ -1307,7 +1307,7 @@ def test_missing_nationality_is_not_invented(ny_chat, fake_llm, liteapi):
     send(ny_chat, NY_TRIP)
     body = send(ny_chat, "3 rooms, 2 adults each")
     assert body["status"] == "collecting"
-    assert QUESTIONS["guest_nationality"] in body["reply"]
+    assert "To find hotels I'll also need to know your nationality." in body["reply"]
     assert body["trip_spec"]["guest_nationality"] is None
     assert body["hotels"] == []
     assert not fake.calls and not fake.currency_calls and not fake.city_calls

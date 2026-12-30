@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { checkHealth, PlannerError, sendChat } from './api'
+import { bookStay, cancelBooking, checkHealth, getBooking, listBookings, PlannerError, quoteStay, sendChat } from './api'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -228,5 +228,47 @@ describe('health', () => {
     fetchMock.mockResolvedValue(answer(body, status))
     expect(await checkHealth()).toBe(expected)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/health')
+  })
+})
+
+describe('booking contract', () => {
+  // as schemas/booking.py sends it
+  const stay = {
+    hotel_id: 'h1', hotel_name: null, checkin: '2027-06-10', checkout: '2027-06-13', rooms: [{ number: 1, adults: 2, children: 0, name: null, board: null }],
+    total: '620.00', pay_now: '600.00', pay_at_hotel: '20.00', currency: 'GBP', refundable: null, cancellation_rules: [], test_mode: true,
+  }
+  const booking = { ...stay, booking_id: 'q/1', status: 'confirmed', provider_booking_id: null, hotel_confirmation_code: null, cancellation_fee: null, refund_amount: null }
+
+  it('uses the right method, path and body for each call', async () => {
+    fetchMock.mockImplementation(async (url, init) => answer(url === '/api/bookings' && !init?.method ? [booking] : { ...booking, quote_id: 'q1' }))
+    const holder = { first_name: 'Test', last_name: 'Traveler' }
+    const body = { quote_id: 'q1', accepted_total: '620.00', holder: { ...holder, email: 'test@example.com' }, guests: [holder] }
+    await quoteStay('offer-1')
+    await bookStay(body)
+    await listBookings()
+    await getBooking('q/1')
+    await cancelBooking('q/1')
+    expect(fetchMock.mock.calls.map(([url, init]) => [init?.method ?? 'GET', url, init?.body ? JSON.parse(String(init.body)) : null])).toEqual([
+      ['POST', '/api/bookings/quote', { offer_id: 'offer-1' }], ['POST', '/api/bookings', body], ['GET', '/api/bookings', null],
+      ['GET', '/api/bookings/q%2F1', null], ['POST', '/api/bookings/q%2F1/cancel', {}],
+    ])
+  })
+
+  it('keeps the price exactly as sent, because it has to be accepted unchanged', async () => {
+    fetchMock.mockResolvedValue(answer({ ...stay, quote_id: 'q1', terms_changed: true }))
+    expect(await quoteStay('offer-1')).toMatchObject({ total: '620.00', pay_at_hotel: '20.00', terms_changed: true })
+  })
+
+  it.each([
+    ['not in test mode', { test_mode: false }], ['without a total', { total: null }], ['without rooms', { rooms: [] }],
+    ['with an unknown status', { status: 'maybe' }], ['without an id', { booking_id: '' }],
+  ])('refuses a booking %s', async (_, changes) => {
+    fetchMock.mockResolvedValue(answer({ ...booking, ...changes }))
+    expect((await failure(getBooking('q1'))).message).toBe('The booking service returned an unexpected response.')
+  })
+
+  it('says so when the backend is not running', async () => {
+    fetchMock.mockImplementation(async () => new Response('', { status: 502 }))
+    expect((await failure(listBookings())).message).toMatch(/^Could not reach the travel planner/)
   })
 })

@@ -124,12 +124,22 @@ export function tripNote(parts: Part[]) {
   return parts.map(part => part.text + '.').join(' ')
 }
 
+/** The interests as chosen in the form, with those that the chat added or removed in the meantime. */
+export function carryInterests(changes: TripChanges, before: string[], after: string[]): TripChanges {
+  const { interests } = changes
+  if (!interests) return changes
+  return { ...changes, interests: interestOptions.filter(item => (before.includes(item) === after.includes(item) ? interests : after).includes(item)) }
+}
+
 /** Why this can't be sent as one message, or an empty string. */
 export function noteProblem(changes: TripChanges, trip: TripSpec) {
   const parts = tripParts(changes, trip)
   if (!parts.length) return 'Change at least one detail before sending.'
   if (tripNote(parts).length > 1000) return 'That is too much for one message. Please send fewer details at a time.'
   const scope = changes.lodgingScope ?? trip.accommodation_budget_scope
+  if (scope !== trip.accommodation_budget_scope && !parts.some(part => part.keys.includes('lodgingScope'))) {
+    return 'Enter an accommodation budget too, so that “' + (scope === 'per_person' ? 'Per person' : 'Total for everyone') + '” has an amount.'
+  }
   // the agent finds "per person" by the amount, so it can't tell two equal amounts apart
   if (Number(changes.budget) && Number(changes.budget) === Number(changes.lodging) && (scope === 'per_person') !== (trip.budget_scope === 'per_person')) {
     return 'Your trip and accommodation budgets are the same amount, but only one is per person. Please send them one at a time.'

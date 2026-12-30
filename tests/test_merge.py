@@ -194,7 +194,7 @@ def test_model_picking_one_side_of_an_or_becomes_a_conflict():
 def test_or_conflict_for_days():
     r = run("7 or 10 days", found(num_days=10))
     assert r.spec.num_days is None
-    assert r.conflicts == ["For num days you said 7 and 10."]
+    assert r.conflicts == ["For trip length you said 7 and 10."]
 
 
 def test_imagined_conflict_is_ignored():

@@ -89,6 +89,48 @@ export interface DayPlan {
   total_drive_time_minutes: number | null
 }
 
+export interface Guest {
+  first_name: string
+  last_name: string
+}
+
+/** What a price check or booking covers. Amounts stay strings, because the backend compares them exactly. */
+export interface Stay {
+  hotel_id: string | null
+  hotel_name: string | null
+  checkin: string | null
+  checkout: string | null
+  rooms: Array<{ number: number; adults: number | null; children: number; name: string | null; board: string | null }>
+  total: string // pay_now + pay_at_hotel
+  pay_now: string
+  pay_at_hotel: string
+  currency: string
+  refundable: boolean | null
+  // cancelling after this local time costs the amount
+  cancellation_rules: Array<{ room: number; after: string; timezone: string | null; amount: string; currency: string | null; type: string | null }>
+}
+
+export interface Quote extends Stay {
+  quote_id: string
+  terms_changed: boolean // meals or cancellation terms differ from the search
+}
+
+export interface Booking extends Stay {
+  booking_id: string // the same as the quote_id it was made from
+  status: 'pending' | 'confirmed' | 'cancelled' | 'failed'
+  provider_booking_id: string | null
+  hotel_confirmation_code: string | null
+  cancellation_fee: string | null
+  refund_amount: string | null
+}
+
+export interface BookingRequest {
+  quote_id: string
+  accepted_total: string
+  holder: Guest & { email: string }
+  guests: Guest[] // the lead guest of each room, in the order of the quote's rooms
+}
+
 /** The parts of the POST /plan answer that the page shows. */
 export interface DailyPlan {
   status: 'ready' | 'partial'
@@ -102,6 +144,10 @@ const chatTimeout = 180_000
 const healthTimeout = 5_000
 // Finding a city's famous sights alone can take over a minute when the map service is slow.
 const planTimeout = 180_000
+// The backend waits up to 130 seconds for the hotel provider, then may look the booking up.
+const bookingTimeout = 180_000
+
+const accountTimeout = 30_000
 
 const unreachable = 'Could not reach the travel planner. Check that the backend is running and try again.'
 
@@ -175,6 +221,13 @@ async function responseError(response: Response) {
   return new PlannerError('The travel planner is unavailable (HTTP ' + status + '). Please try again.', { status })
 }
 
+let onLoginRefused = () => {}
+/** Calls `listener` when the backend refuses a request because nobody is logged in any more. */
+export function whenLoginRefused(listener: () => void) {
+  onLoginRefused = listener
+  return () => { onLoginRefused = () => {} }
+}
+
 /** One JSON call. Every failure is a PlannerError, and the timeout covers reading the body too. */
 async function request(path: string, timeout: number, body?: object): Promise<unknown> {
   const controller = new AbortController()
@@ -189,6 +242,7 @@ async function request(path: string, timeout: number, body?: object): Promise<un
     } catch (cause) {
       throw new PlannerError(unreachable, { cause })
     }
+    if (response.status === 401 && !path.startsWith('/auth/')) onLoginRefused()
     if (!response.ok) throw await responseError(response)
     try {
       return await response.json()
@@ -243,20 +297,73 @@ function readTrip(value: unknown): TripSpec | null {
   }
 }
 
+// A dev or hosting proxy reports a stopped backend as a bare 5xx.
+async function explainOutage(failure: unknown) {
+  if (failure instanceof PlannerError && failure.status && failure.status >= 500 && !failure.detail && !(await checkHealth())) {
+    return new PlannerError(unreachable, { status: failure.status })
+  }
+  return failure
+}
+
+export interface User {
+  user_id: string
+  full_name: string
+  email: string
+}
+
+function readUser(answer: unknown): User | null {
+  const user = record(answer).user
+  if (user === null) return null
+  const { user_id, full_name, email } = record(user)
+  if (typeof user_id !== 'string' || !user_id || typeof full_name !== 'string' || typeof email !== 'string') {
+    throw new PlannerError('The planner returned an unexpected response.')
+  }
+  return { user_id, full_name, email }
+}
+
+/** Who is logged in, according to the backend. The login itself is a cookie that scripts can't read. */
+export async function loadUser() {
+  try {
+    return readUser(await request('/auth/session', accountTimeout))
+  } catch (failure) {
+    throw await explainOutage(failure)
+  }
+}
+
+async function enter(path: string, body: object) {
+  let user: User | null
+  try {
+    user = readUser(await request(path, accountTimeout, body))
+  } catch (failure) {
+    throw await explainOutage(failure)
+  }
+  if (!user) throw new PlannerError('The planner returned an unexpected response.')
+  return user
+}
+
+export const signUp = (body: { full_name: string; email: string; password: string }) => enter('/auth/signup', body)
+export const logIn = (body: { email: string; password: string }) => enter('/auth/login', body)
+
+export async function logOut() {
+  try {
+    await request('/auth/logout', accountTimeout, {})
+  } catch (failure) {
+    throw await explainOutage(failure)
+  }
+}
+
 export async function sendChat(sessionId: string, message: string): Promise<ChatResponse> {
   let answer: unknown
   try {
     answer = await request('/chat', chatTimeout, { session_id: sessionId, message })
   } catch (failure) {
     if (failure instanceof PlannerError) {
-      const { status, detail, fields } = failure
+      const { status, fields } = failure
       if (fields.some(({ field }) => field === 'message')) {
         throw new PlannerError('Please enter a message between 1 and 1,000 characters.', { status, fields })
       }
-      // A dev or hosting proxy reports a stopped backend as a bare 5xx.
-      if (status && status >= 500 && !detail && !(await checkHealth())) throw new PlannerError(unreachable, { status })
     }
-    throw failure
+    throw await explainOutage(failure)
   }
 
   const data = answer as Record<string, unknown> | null
@@ -349,6 +456,93 @@ export async function createPlan(body: PlanRequest): Promise<DailyPlan> {
       }
     }),
   }
+}
+
+function amountOrNull(value: unknown) {
+  const text = typeof value === 'number' ? String(value) : textOrNull(value)
+  return text && Number.isFinite(Number(text)) ? text : null
+}
+
+function readStay(data: Json): Stay {
+  const [total, payNow, payAtHotel] = [data.total, data.pay_now, data.pay_at_hotel].map(amountOrNull)
+  const currency = textOrNull(data.currency)
+  // The backend only books in test mode; anything else must never look like a booking here.
+  if (data.test_mode !== true || !total || !payNow || !payAtHotel || !currency || !Array.isArray(data.rooms) || !data.rooms.length) {
+    throw new PlannerError('The booking service returned an unexpected response.')
+  }
+  return {
+    hotel_id: textOrNull(data.hotel_id),
+    hotel_name: textOrNull(data.hotel_name),
+    checkin: textOrNull(data.checkin),
+    checkout: textOrNull(data.checkout),
+    rooms: data.rooms.map((value, index) => {
+      const room = record(value)
+      return {
+        number: numberOrNull(room.number) ?? index + 1, adults: numberOrNull(room.adults), children: numberOrNull(room.children) ?? 0,
+        name: textOrNull(room.name), board: textOrNull(room.board),
+      }
+    }),
+    total, pay_now: payNow, pay_at_hotel: payAtHotel, currency,
+    refundable: typeof data.refundable === 'boolean' ? data.refundable : null,
+    cancellation_rules: (Array.isArray(data.cancellation_rules) ? data.cancellation_rules : []).flatMap(value => {
+      const rule = record(value)
+      const after = textOrNull(rule.after)
+      const amount = amountOrNull(rule.amount)
+      return after && amount ? [{
+        room: numberOrNull(rule.room) ?? 1, after, timezone: textOrNull(rule.timezone), amount,
+        currency: textOrNull(rule.currency), type: textOrNull(rule.type),
+      }] : []
+    }),
+  }
+}
+
+function readBooking(value: unknown): Booking {
+  const data = record(value)
+  const id = textOrNull(data.booking_id)
+  const status = (['pending', 'confirmed', 'cancelled', 'failed'] as const).find(item => item === data.status)
+  if (!id || !status) throw new PlannerError('The booking service returned an unexpected response.')
+  return {
+    ...readStay(data), booking_id: id, status,
+    provider_booking_id: textOrNull(data.provider_booking_id),
+    hotel_confirmation_code: textOrNull(data.hotel_confirmation_code),
+    cancellation_fee: amountOrNull(data.cancellation_fee),
+    refund_amount: amountOrNull(data.refund_amount),
+  }
+}
+
+async function bookingRequest(path: string, body?: object) {
+  try {
+    return await request('/bookings' + path, bookingTimeout, body)
+  } catch (failure) {
+    throw await explainOutage(failure)
+  }
+}
+
+/** Asks for the current price and terms. This reserves nothing. */
+export async function quoteStay(offerId: string): Promise<Quote> {
+  const data = record(await bookingRequest('/quote', { offer_id: offerId }))
+  const id = textOrNull(data.quote_id)
+  if (!id) throw new PlannerError('The booking service returned an unexpected response.')
+  return { ...readStay(data), quote_id: id, terms_changed: data.terms_changed === true }
+}
+
+/** Makes a test booking. Sending the same quote again never books twice. */
+export async function bookStay(body: BookingRequest) {
+  return readBooking(await bookingRequest('', body))
+}
+
+export async function listBookings(): Promise<Booking[]> {
+  const data = await bookingRequest('')
+  if (!Array.isArray(data)) throw new PlannerError('The booking service returned an unexpected response.')
+  return data.map(readBooking)
+}
+
+export async function getBooking(id: string) {
+  return readBooking(await bookingRequest('/' + encodeURIComponent(id)))
+}
+
+export async function cancelBooking(id: string) {
+  return readBooking(await bookingRequest('/' + encodeURIComponent(id) + '/cancel', {}))
 }
 
 export async function checkHealth(): Promise<boolean> {

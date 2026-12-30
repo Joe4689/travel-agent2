@@ -1,22 +1,19 @@
-"""Who may call the API, how often, and whose chat is whose."""
+"""Who may call the API, how often, and who is logged in."""
 
-import hashlib
-import re
 import secrets
 import time
 from collections import deque
 from collections.abc import Callable
 
-from fastapi import Request, Response
+from fastapi import Depends, Request, Response
 
 from core.config import Settings
 from core.exceptions import ApplicationError
+from schemas.user import User
+from services.auth_service import AuthService
 
-CLIENT_COOKIE = "travel_client"
-CLIENT_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
-COOKIE_MAX_AGE = 30 * 24 * 3600
-# the longest browsers allow, so a traveller still finds a stay booked months ahead
-BOOKING_COOKIE_MAX_AGE = 400 * 24 * 3600
+LOGIN_COOKIE = "travel_login"
+LOG_IN_FIRST = "Please log in to continue."
 MINUTE = 60
 DAY = 24 * 3600
 MAX_TRACKED_CLIENTS = 10_000
@@ -97,38 +94,49 @@ def limit_booking(request: Request) -> None:
     )
 
 
-def _keep_client(request: Request, response: Response, token: str, max_age: int) -> None:
+def limit_auth(request: Request) -> None:
+    settings = _settings(request)
+    request.app.state.rate_limiter.check(
+        "auth", _client_address(request), [(settings.auth_limit_per_minute, MINUTE)]
+    )
+
+
+def login_token(request: Request) -> str:
+    return request.cookies.get(LOGIN_COOKIE, "")
+
+
+def keep_browser_login(request: Request, response: Response, token: str) -> None:
+    """Scripts can't read this cookie, and other websites can't make the browser send it with a POST."""
     response.set_cookie(
-        CLIENT_COOKIE,
+        LOGIN_COOKIE,
         token,
-        max_age=max_age,
+        max_age=_settings(request).login_days * DAY,
         httponly=True,
         samesite="lax",
         secure=_settings(request).cookie_secure or request.url.scheme == "https",
     )
 
 
-def _owner_id(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()[:32]
+def end_browser_login(request: Request, response: Response) -> None:
+    response.delete_cookie(
+        LOGIN_COOKIE,
+        httponly=True,
+        samesite="lax",
+        secure=_settings(request).cookie_secure or request.url.scheme == "https",
+    )
 
 
-def chat_owner(request: Request, response: Response) -> str:
-    """Tie chats to the browser that started them, so a session ID alone opens nothing.
+def get_auth_service(request: Request) -> AuthService:
+    return request.app.state.auth_service
 
-    The browser keeps a random token in a cookie. Chats are stored under its hash, so
-    the same session ID sent from elsewhere starts an empty chat of its own.
+
+async def current_user(request: Request, auth: AuthService = Depends(get_auth_service)) -> User:
+    """The logged-in traveller. Everything private is saved and looked up under `user_id`.
+
+    The ID only ever comes from the login cookie, so a session ID or an ID in the request
+    body opens nothing.
     """
-    token = request.cookies.get(CLIENT_COOKIE, "")
-    if not CLIENT_TOKEN.fullmatch(token):
-        token = secrets.token_urlsafe(32)
-        _keep_client(request, response, token, COOKIE_MAX_AGE)
-    return _owner_id(token)
-
-
-def booking_owner(request: Request, response: Response) -> str:
-    """The same owner as in the chat, remembered for longer."""
-    token = request.cookies.get(CLIENT_COOKIE, "")
-    if not CLIENT_TOKEN.fullmatch(token):
-        token = secrets.token_urlsafe(32)
-    _keep_client(request, response, token, BOOKING_COOKIE_MAX_AGE)
-    return _owner_id(token)
+    user = await auth.user_for(login_token(request))
+    if user is None:
+        raise ApplicationError(LOG_IN_FIRST, status_code=401)
+    return user

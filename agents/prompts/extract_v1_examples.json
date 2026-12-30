@@ -4,6 +4,14 @@
     "answer": {"message_type": "trip_info", "updates": {"country": "Japan", "num_days": 10, "budget_amount": 3000, "budget_currency": "USD"}}
   },
   {
+    "message": "can you plan a trip to Oslo?",
+    "answer": {"message_type": "trip_info", "updates": {"region": "Oslo", "country": "Norway"}}
+  },
+  {
+    "message": "Sydney please",
+    "answer": {"message_type": "trip_info", "updates": {"region": "Sydney", "country": "Australia"}}
+  },
+  {
     "message": "two adults and a baby, 1k each",
     "answer": {"message_type": "trip_info", "updates": {"party_size": 3, "budget_amount": 1000, "budget_scope": "per_person"}}
   },
@@ -30,6 +38,10 @@
   {
     "message": "one room for me, my husband and our kids aged 4 and 8",
     "answer": {"message_type": "trip_info", "updates": {"party_size": 4, "rooms": [{"count": 1, "adults": 2, "children_ages": [4, 8]}]}}
+  },
+  {
+    "message": "who painted the Mona Lisa?",
+    "answer": {"message_type": "off_topic"}
   },
   {
     "message": "thanks!",

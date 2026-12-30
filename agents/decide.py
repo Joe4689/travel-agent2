@@ -3,11 +3,11 @@ from datetime import date
 from typing import Literal
 
 from agents.merge import MergeResult
-from schemas.trip import REQUIRED_FIELDS, Extraction, TripSpec
+from schemas.trip import REQUIRED_FIELDS, Extraction, RoomOccupancy, TripSpec
 
 Action = Literal["confirmed", "redirect", "clarify", "ask_change", "ask", "confirm"]
 
-MAX_QUESTIONS = 2
+ONE_ADULT = [RoomOccupancy(adults=1)]
 
 
 @dataclass
@@ -26,6 +26,22 @@ def open_needs(spec: TripSpec, rejected: dict[str, str], unclear: list[str]) -> 
     return list(dict.fromkeys([*rejected, *vague, *spec.missing_required()]))
 
 
+def only_adds(before: TripSpec, after: TripSpec) -> bool:
+    """Whether every detail that was known is still the same."""
+    for name in TripSpec.model_fields:
+        old, new = getattr(before, name), getattr(after, name)
+
+        if old == new or old in (None, []):
+            continue
+        if name == "interests" and set(old) <= set(new):
+            continue
+        if name == "accommodation_budget_scope" and before.accommodation_budget_amount is None:
+            continue
+        return False
+
+    return True
+
+
 def decide(
     merged: MergeResult,
     prev_spec: TripSpec,
@@ -36,6 +52,13 @@ def decide(
 ) -> Decision:
     spec = merged.spec
     rejected = dict(merged.rejected)
+
+    # someone travelling alone needs one room for one adult, so there is nothing to ask
+    if spec.party_size == 1 and spec.rooms is None:
+        spec = spec.model_copy(update={"rooms": list(ONE_ADULT)})
+    elif spec.party_size != 1 and spec.rooms == ONE_ADULT == prev_spec.rooms:
+        spec = spec.model_copy(update={"rooms": None})
+
     changed = spec != prev_spec
 
     # old chat reopened after the start date
@@ -54,36 +77,25 @@ def decide(
         rejected["accommodation_budget_amount"] = budget_issue
 
     needs = open_needs(spec, rejected, extraction.unclear)
-    # Only request nationality once a hotel search is otherwise ready.
-    if (
-        not needs
-        and spec.region
-        and spec.accommodation_budget_amount is not None
-        and spec.rooms
-        and spec.num_days is not None
-        and spec.num_days >= 2
-        and not spec.guest_nationality
-    ):
-        needs.append("guest_nationality")
-
     kind = extraction.message_type
 
     def result(action: Action, **kwargs) -> Decision:
         return Decision(action=action, spec=spec, rejected=rejected, **kwargs)
 
-    settled = not needs and not merged.conflicts and not changed
-    if awaiting and kind == "yes" and settled:
+    clear = not needs and not merged.conflicts
+    if awaiting and kind == "yes" and clear and not changed:
         return result("confirmed")
-    if already_confirmed and settled and kind in ("yes", "trip_info", "greeting"):
+    # adding a hotel budget to a confirmed trip isn't a reason to confirm it all again
+    if already_confirmed and clear and kind in ("yes", "trip_info", "greeting") and only_adds(prev_spec, spec):
         return result("confirmed")
 
     if kind in ("off_topic", "non_english"):
         # keep the flag so a "yes" after a side remark still confirms
-        return result("redirect", fields=needs[:1], awaiting_confirmation=awaiting)
+        return result("redirect", fields=needs, awaiting_confirmation=awaiting)
     if merged.conflicts:
         return result("clarify", conflicts=list(merged.conflicts))
     if (awaiting or already_confirmed) and kind == "no" and not changed:
         return result("ask_change")
     if needs:
-        return result("ask", fields=needs[:MAX_QUESTIONS])
+        return result("ask", fields=needs)  # everything at once, never one by one
     return result("confirm", awaiting_confirmation=True)

@@ -8,7 +8,7 @@ from time import monotonic
 from weakref import WeakValueDictionary
 
 from agents.graph import ACCOMMODATION, build_graph, note_shown_reply, run_turn
-from agents.reply import QUESTIONS, ROOMS_QUESTION, describe_rooms
+from agents.reply import describe_rooms, hotel_question, show_number
 from core.cache import TTLCache
 from core.config import Settings
 from schemas.chat import ChatRequest, ChatResponse
@@ -25,6 +25,7 @@ from services.hotel_recommendations import (
 )
 from services.llm_client import OllamaClient
 from services.hotel_reranker import rerank_hotels
+from services.memory import MemoryStore
 from services.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -32,13 +33,22 @@ logger = logging.getLogger(__name__)
 # a "thanks" after confirming shows the same offers instead of searching again
 SEARCH_CACHE_SECONDS = 10 * 60
 
+# how long an unrelated question can still bring back the offers on screen
+SHOWN_SECONDS = 60 * 60
+
+# seconds; a slow memory must not hold up the first answer
+MEMORY_TIMEOUT = 3.0
+
 # LiteAPI sometimes says "no availability" by mistake, so ask once more
 EMPTY_SEARCH_DELAY = 1.0  # seconds
 
 ERROR_REPLY = "Sorry, something went wrong on my side. Please try again."
 
-ROOMS_NEEDED_REPLY = (
-    f"Trip confirmed. Before I search for hotels: {ROOMS_QUESTION}"
+ROOMS_NEEDED_REPLY = hotel_question(["rooms"], None)
+
+ONE_DAY_REPLY = (
+    "Trip confirmed. A one-day trip has no overnight stay, "
+    "so there are no hotels to search for."
 )
 
 SEARCH_FAILED_REPLIES = {
@@ -154,6 +164,23 @@ def unsupported_currency_reply(
     )
 
 
+def suggestions(spec: TripSpec) -> str:
+    """What the traveller could change when nothing was found."""
+    ideas = [
+        f"an accommodation budget above {show_number(spec.accommodation_total())} {spec.budget_currency}"
+    ]
+
+    if spec.hotel_stars:
+        ideas.append(f"a different star rating than {spec.hotel_stars}")
+
+    if spec.min_review_score:
+        ideas.append(f"a review score below {spec.min_review_score:g}")
+
+    ideas.append("other dates")
+
+    return f" You could try {', '.join(ideas[:-1])} or {ideas[-1]}."
+
+
 def search_reply(outcome: HotelSearchOutcome, spec: TripSpec) -> str:
     rooms = describe_rooms(spec.rooms)
 
@@ -180,7 +207,7 @@ def search_reply(outcome: HotelSearchOutcome, spec: TripSpec) -> str:
     if outcome.verified:
         return (
             f"Trip confirmed. I found no hotel offers "
-            f"that fit your filters.{left_out}"
+            f"that fit your filters.{left_out}{suggestions(spec)}"
         )
 
     if outcome.unverified:
@@ -193,7 +220,7 @@ def search_reply(outcome: HotelSearchOutcome, spec: TripSpec) -> str:
 
     return (
         f"Trip confirmed. I found no hotels with availability "
-        f"for {rooms} on these dates."
+        f"for {rooms} on these dates. You could try other dates, another room split or a nearby city."
     )
 
 
@@ -205,10 +232,14 @@ class ChatService:
         *,
         reranker_client: OllamaClient | None = None,
         reranker_timeout: float = 30.0,
+        memory: MemoryStore | None = None,
     ) -> None:
 
         self.graph = graph
         self.store = store
+
+        # Long-Term Memory; without it, every chat starts from nothing
+        self._memory = memory
 
         # AI hotel reranker configuration
         self._reranker = reranker_client
@@ -224,30 +255,67 @@ class ChatService:
             max_size=200
         )
 
+        # the offers each chat saw last, for answers that don't search again
+        self._shown = TTLCache(
+            ttl=SHOWN_SECONDS,
+            max_size=200
+        )
+
     async def handle(
         self,
         request: ChatRequest,
-        owner: str | None = None
+        user_id: str | None = None
     ) -> ChatResponse:
-        """Answer one message. The same session ID from another owner is another chat."""
+        """Answer one message. The same session ID from another user is another chat.
+
+        `user_id` is the logged-in account; only scripts and tests leave it out.
+        """
 
         thread_id = (
-            f"{owner}:{request.session_id}"
-            if owner
+            f"{user_id}:{request.session_id}"
+            if user_id
             else request.session_id
         )
 
         lock = self._locks.setdefault(thread_id, asyncio.Lock())
 
         async with lock:
-            response = await self._answer(request, thread_id)
+            response = await self._answer(request, thread_id, user_id)
 
             if response.status != "error":
-                await self._remember(thread_id, response)
+                await self._remember(thread_id, response, user_id)
+
+            if response.status == "confirmed" and response.hotels:
+                self._shown.set(thread_id, response)
 
             return response
 
-    async def _remember(self, thread_id: str, response: ChatResponse) -> None:
+    def _hotels_shown(self, thread_id: str, spec: TripSpec) -> list[dict]:
+        last = self._shown.get(thread_id)
+        return last.hotels if last is not None and last.trip_spec == spec else []
+
+    async def _preferences(self, thread_id: str, user_id: str | None) -> dict | None:
+        """What Long-Term Memory knows about this user, once, at the start of a chat."""
+        if self._memory is None or user_id is None:
+            return None
+
+        try:
+            state = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
+            if state.values:
+                return None
+
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                known = await self._memory.retrieve(user_id)
+            return known.model_dump(mode="json") if known else None
+
+        except Exception:
+            # a chat without memories is better than no chat
+            logger.exception("could not load the traveller's preferences")
+            return None
+
+    async def _remember(
+        self, thread_id: str, response: ChatResponse, user_id: str | None = None
+    ) -> None:
         spec = response.trip_spec
 
         try:
@@ -257,24 +325,32 @@ class ChatService:
 
             # the graph already knows its own replies
             if state.values.get("reply") != response.reply:
-                asked_budget = (
-                    spec is not None
-                    and spec.accommodation_budget_amount is None
-                )
+                missing = spec.missing_for_hotels() if spec is not None else []
 
                 await note_shown_reply(
                     self.graph,
                     thread_id,
                     response.reply,
-                    pending=ACCOMMODATION if asked_budget else None
+                    pending=ACCOMMODATION if ACCOMMODATION in missing else None,
+                    asked=missing
                 )
 
             if self.store is not None:
-                await self.store.touch(thread_id)
+                await self.store.touch(thread_id, user_id)
 
         except Exception:
             # the traveller still gets the answer that is ready
             logger.exception("could not save the last reply")
+            await self._recover()
+
+    async def _recover(self) -> None:
+        if self.store is None:
+            return
+
+        try:
+            await self.store.recover()
+        except Exception:
+            logger.exception("could not reset the chat database")
 
     async def _search(self, search_request: dict, **filters) -> HotelSearchOutcome:
         key = json.dumps([search_request, filters], sort_keys=True, default=str)
@@ -307,6 +383,9 @@ class ChatService:
         self._searches.discard_if(
             lambda outcome: any(h.get("offer_id") == offer_id for h in outcome.hotels)
         )
+        self._shown.discard_if(
+            lambda response: any(h.offer_id == offer_id for h in response.hotels)
+        )
 
     async def _personalize(self, hotels: list[dict], interests: list[str]) -> list[dict]:
         """Rank verified offers for this traveller without changing cached results."""
@@ -316,11 +395,14 @@ class ChatService:
         try:
             async with asyncio.timeout(self._reranker_timeout):
                 ids = list(dict.fromkeys(h["hotel_id"] for h in hotels[:10]))
-                rows = await asyncio.gather(
-                    *(asyncio.to_thread(hotel_recommendations.hotel_details, key)
-                      for key in ids),
-                    return_exceptions=True,
-                )
+                # LiteAPI answers 429 when asked too fast
+                slots = asyncio.Semaphore(hotel_recommendations.DETAIL_WORKERS)
+
+                async def look_up(key: str) -> dict:
+                    async with slots:
+                        return await asyncio.to_thread(hotel_recommendations.hotel_details, key)
+
+                rows = await asyncio.gather(*map(look_up, ids), return_exceptions=True)
                 details = {
                     key: row for key, row in zip(ids, rows)
                     if isinstance(row, dict)
@@ -351,21 +433,24 @@ class ChatService:
     async def _answer(
         self,
         request: ChatRequest,
-        thread_id: str
+        thread_id: str,
+        user_id: str | None = None
     ) -> ChatResponse:
         try:
             state = await run_turn(
                 self.graph,
                 thread_id,
                 request.message,
-                user_id=request.user_id
+                user_id=user_id,
+                preferences=await self._preferences(thread_id, user_id)
             )
 
         except Exception:
             logger.exception(
-                "chat turn failed for session %s",
+                "chat turn failed for session %r",
                 request.session_id
             )
+            await self._recover()
 
             return ChatResponse(
                 reply=ERROR_REPLY,
@@ -378,53 +463,32 @@ class ChatService:
         reply = state["reply"]
         hotels = []
 
+        if confirmed and state["action"] != "confirmed":
+            # an unrelated question, or a message the AI couldn't read, changes nothing
+            missing = spec.missing_for_hotels()
+
+            if state["action"] == "redirect" and missing:
+                reply += f" {hotel_question(missing, spec.country, first=False)}"
+
+            return ChatResponse(
+                reply=reply,
+                trip_spec=spec,
+                status="confirmed",
+                hotels=self._hotels_shown(thread_id, spec),
+            )
+
         if confirmed:
-            if spec.accommodation_budget_amount is None:
-                reply = (
-                    "Trip confirmed. How much can you "
-                    "spend on accommodation?"
+            missing = spec.missing_for_hotels()
+
+            if spec.num_days == 1:
+                reply = ONE_DAY_REPLY
+
+            elif missing:
+                reply = hotel_question(
+                    missing,
+                    spec.country,
+                    first=not state["was_confirmed"]
                 )
-
-            elif not spec.country:
-                reply = "Which country would you like to visit?"
-                confirmed = False
-
-            elif not spec.region:
-                reply = (
-                    f"Which city in {spec.country} "
-                    "would you like to stay in?"
-                )
-                confirmed = False
-
-            elif not spec.budget_currency:
-                reply = (
-                    "Which currency would you like "
-                    "to use for your budget?"
-                )
-                confirmed = False
-
-            elif spec.start_date is None:
-                reply = "When would you like to check in?"
-                confirmed = False
-
-            elif spec.num_days is None or spec.num_days < 2:
-                reply = (
-                    "Hotel searches require at least two travel "
-                    "days to include one overnight stay."
-                )
-
-            elif spec.rooms is None:
-                reply = ROOMS_NEEDED_REPLY
-
-            elif spec.room_issue():
-                reply = (
-                    f"Trip confirmed. {spec.room_issue()} "
-                    f"{ROOMS_QUESTION}"
-                )
-
-            elif not spec.guest_nationality:
-                reply = QUESTIONS["guest_nationality"]
-                confirmed = False
 
             else:
                 try:
@@ -492,7 +556,7 @@ class ChatService:
 
                 except HotelSearchError as exc:
                     logger.warning(
-                        "hotel search failed for session %s (%s): %s",
+                        "hotel search failed for session %r (%s): %s",
                         request.session_id,
                         exc.kind,
                         exc,
@@ -513,7 +577,7 @@ class ChatService:
                     ArithmeticError,
                 ):
                     logger.exception(
-                        "hotel search failed for session %s",
+                        "hotel search failed for session %r",
                         request.session_id
                     )
 
@@ -522,6 +586,9 @@ class ChatService:
                 else:
                     hotels = await self._personalize(outcome.hotels, spec.interests)
                     reply = search_reply(outcome, spec)
+
+            if state["lead"]:
+                reply = f"{state['lead']} {reply}"
 
         return ChatResponse(
             reply=reply,
@@ -533,7 +600,8 @@ class ChatService:
 
 def build_chat_service(
     settings: Settings,
-    store: SessionStore | None = None
+    store: SessionStore | None = None,
+    memory: MemoryStore | None = None
 ) -> ChatService:
     store = store or SessionStore(ttl_seconds=settings.chat_ttl_days * 24 * 3600)
 
@@ -543,4 +611,5 @@ def build_chat_service(
         store,
         reranker_client=client if settings.enable_hotel_reranker else None,
         reranker_timeout=settings.hotel_reranker_timeout,
+        memory=memory,
     )

@@ -1,8 +1,9 @@
-import type { ReactNode } from 'react'
-import type { TripSpec } from './api'
+import { useEffect, useRef, type ReactNode } from 'react'
+import type { TripSpec, User } from './api'
 import { destinationLink, destinations } from './destinations'
 
-type Page = 'planner' | 'confirmation' | 'hotels' | 'compare' | 'overview' | 'itinerary' | 'budget'
+export const pages = ['planner', 'confirmation', 'hotels', 'compare', 'booking', 'bookings', 'overview', 'itinerary', 'budget'] as const
+export type Page = (typeof pages)[number]
 
 export function Icon({ name }: { name: string }) {
   return <span className="icon" aria-hidden="true">{name}</span>
@@ -13,43 +14,75 @@ export function Brand() {
 }
 
 const navigation = [
-  ['planner', 'Plan trip'], ['hotels', 'Hotels'], ['overview', 'Trip overview'],
+  ['planner', 'Plan trip'], ['hotels', 'Hotels'], ['booking', 'Booking'], ['overview', 'Trip overview'],
   ['itinerary', 'Itinerary'], ['budget', 'Budget'],
 ] as const
 
-export function Header({ page, hasTrip, hotelCount, pending, onReset }: {
+export function Header({ page, hasTrip, hotelCount, pending, onReset, user, loggingOut, onLogOut }: {
   page: Page; hasTrip: boolean; hotelCount: number; pending: boolean; onReset: () => void
+  user: User; loggingOut: boolean; onLogOut: () => void
 }) {
-  const current = page === 'confirmation' ? 'planner' : page === 'compare' ? 'hotels' : page
+  const current = page === 'confirmation' ? 'planner' : page === 'compare' ? 'hotels' : page === 'bookings' ? 'booking' : page
+  const nav = useRef<HTMLElement>(null)
+  // on a phone the links scroll sideways, so keep the current one in view
+  useEffect(() => {
+    const link = nav.current?.querySelector<HTMLElement>('[aria-current]')
+    if (nav.current && link) nav.current.scrollLeft = link.offsetLeft - nav.current.offsetLeft - (nav.current.clientWidth - link.offsetWidth) / 2
+  }, [current])
   return <header className="workspace-header"><div className="frame workspace-nav">
     <Brand />
-    <nav aria-label="Trip navigation">
+    <nav aria-label="Trip navigation" ref={nav}>
       {navigation.map(([key, label]) => <a key={key} href={'#' + key} aria-current={key === current ? 'page' : undefined}>
         {label}{key === 'hotels' && hotelCount > 0 && <span className="nav-count">{hotelCount}<span className="sr-only"> stays found</span></span>}
       </a>)}
     </nav>
-    {hasTrip && <button className="button outline reset" type="button" disabled={pending} onClick={onReset}>New trip</button>}
+    <div className="header-actions">
+      {hasTrip && <button className="button outline reset" type="button" disabled={pending} onClick={onReset}>New trip</button>}
+      <span className="account" title={user.email}><Icon name="account_circle" /><span className="sr-only">Logged in as </span><span className="account-name">{user.full_name}</span></span>
+      <button className="text-link log-out" type="button" disabled={loggingOut} onClick={onLogOut}>{loggingOut ? 'Logging out…' : 'Log out'}</button>
+    </div>
   </div></header>
+}
+
+const steps = [
+  ['planner', 'Share your trip details', 'Go to the planner'], ['confirmation', 'Confirm your trip', 'Review and confirm'],
+  ['hotels', 'Choose your stay', 'Browse stays'], ['booking', 'Book your stay', 'Go to booking'],
+  ['itinerary', 'Create your itinerary', 'Go to your itinerary'],
+] as const
+
+/** Where the traveler is in the whole plan, and the way to the next step. `done` follows the order of the steps. */
+export function TripProgress({ page, done }: { page: Page; done: boolean[] }) {
+  const at = done.indexOf(false)
+  const [target, title, action] = steps[at] ?? ['overview', 'Your trip is ready', 'See your trip overview']
+  return <section className="trip-progress" aria-label="Trip progress"><div className="frame">
+    <p>{at >= 0 && <><strong>Step {at + 1} of {steps.length}</strong> · </>}{title}</p>
+    <span className="progress-steps" aria-hidden="true">{steps.map(([key], index) =>
+      <i key={key} className={done[index] ? 'done' : index === at ? 'current' : undefined} />)}</span>
+    {page !== target && <a className="text-link" href={'#' + target}>{action}</a>}
+  </div></section>
 }
 
 export function photo(asset: string) {
   return import.meta.env.BASE_URL + (asset === 'santorini' ? 'aegean.jpg' : 'stitch-' + asset + '.jpg')
 }
 
-export function Landing() {
+export function Landing({ user }: { user: User | null | undefined }) {
   return <>
+    <header className="landing-top"><div className="frame landing-nav"><Brand /><nav aria-label="Main navigation">
+      <a href="#explore">Explore</a><a href="#how-it-works">How it works</a>
+      {user === null && <><a href="#login">Log in</a><a href="#signup">Sign up</a></>}
+      {user && <a href="#planner">My trip</a>}
+    </nav></div></header>
+    <main id="main-content" tabIndex={-1}>
     <section className="hero" id="home">
       <img className="hero-photo" src={photo('amalfi')} alt="" fetchPriority="high" />
       <div className="hero-shade" />
-      <header className="frame landing-nav"><Brand /><nav aria-label="Main navigation">
-        <a href="#explore">Explore</a><a href="#how-it-works">How it works</a>
-      </nav></header>
-      <main id="main-content" className="frame hero-content" tabIndex={-1}>
+      <div className="frame hero-content">
         <p className="eyebrow">Your next journey starts here</p>
         <h1>The world is waiting.<br />Where will you go?</h1>
         <p>Discover places, plan meaningful experiences, and make every journey yours.</p>
         <a className="button primary" href="#planner">Plan your journey</a>
-      </main>
+      </div>
     </section>
     <section className="frame editorial-section" id="explore">
       <div className="section-heading">
@@ -77,6 +110,7 @@ export function Landing() {
     <section className="frame editorial-section"><div className="editorial-cta">
       <h2>Ready to shape your next journey?</h2><a href="#planner" className="button light">Plan your journey</a>
     </div></section>
+    </main>
     <footer className="landing-footer"><div className="frame landing-nav"><Brand /><nav aria-label="Footer navigation"><a href="#explore">Destinations</a><a href="#how-it-works">How it works</a></nav></div></footer>
   </>
 }
@@ -127,9 +161,11 @@ export function dateRange(trip: TripSpec | null) {
 }
 
 export function money(amount: number | string, currency: string | null) {
-  const value = typeof amount === 'number'
-    ? new Intl.NumberFormat('en', { maximumFractionDigits: 2 }).format(amount)
-    : amount
+  const number = Number(amount)
+  // three decimals for the few currencies that have them, such as KWD
+  const value = Number.isFinite(number) ? new Intl.NumberFormat('en', {
+    minimumFractionDigits: Number.isInteger(number) ? 0 : 2, maximumFractionDigits: 3,
+  }).format(Math.round(number * 1000) / 1000) : amount
   return currency ? currency + ' ' + value : value
 }
 

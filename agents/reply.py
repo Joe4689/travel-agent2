@@ -3,8 +3,10 @@ from dataclasses import dataclass
 from datetime import date
 
 from agents.decide import Decision
+from agents.grounding import is_unsure
 from schemas.country import NATIONALITY_ALIASES, normalize_country
 from schemas.trip import RoomOccupancy, TripSpec
+from schemas.trip import field_label as label
 
 
 FALLBACK = "Sorry, I didn't catch that. Could you rephrase?"
@@ -88,6 +90,56 @@ VAGUE_QUESTIONS = {
 }
 
 
+# the same questions as parts of one sentence, for asking several at once
+PHRASES = {
+    "country": "where you'd like to go",
+    "region": "the city you'd like to stay in",
+    "start_date": "your start date",
+    "num_days": "how many days you'll stay",
+    "budget_amount": "your approximate budget",
+    "budget_currency": "the currency of your budget",
+    "party_size": "the number of travellers",
+    "accommodation_budget_amount": "your accommodation budget for the whole stay",
+    "rooms": "how everyone is split into rooms (and the age of any child)",
+    "guest_nationality": "your nationality",
+    "hotel_stars": "how many hotel stars you'd like (1 to 5)",
+    "min_review_score": "the lowest review score you'd accept (0 to 10)",
+}
+
+VAGUE_PHRASES = {
+    "country": "which country exactly",
+    "start_date": "which exact day you'd like to start (for example, 10 June)",
+    "num_days": "exactly how many days you'll stay",
+    "budget_amount": "roughly how much you'd like to spend",
+    "party_size": "exactly how many people are going",
+}
+
+# two fields that people give in one go
+PAIRS = {
+    ("start_date", "num_days"): (
+        "your travel dates",
+        "What are your travel dates? For example, 10 June to 15 June.",
+    ),
+    ("budget_amount", "budget_currency"): (
+        "your approximate budget (with the currency)",
+        "What is your approximate budget for the trip, and in which currency?",
+    ),
+}
+
+# instead of "I can only help with your trip" when they ask for a hotel we can't show yet
+TRIPS_ONLY = "I can only help with planning your trip."
+HOTELS_LATER = "I only show real hotels with live prices, once your trip is confirmed."
+
+EXAMPLES = {
+    "country": "Italy",
+    "start_date": "10 June",
+    "num_days": "5 days",
+    "budget_amount": "1500 EUR",
+    "budget_currency": "EUR",
+    "party_size": "2 people",
+}
+
+
 STRICT_HINTS = {
     "country": (
         "Please reply with just the country name, like Italy."
@@ -142,8 +194,8 @@ class Reply:
     ask_counts: dict[str, int]
 
 
-def label(name: str) -> str:
-    return name.replace("_", " ")
+def listed(items: list[str]) -> str:
+    return " and ".join(filter(None, [", ".join(items[:-1]), *items[-1:]]))
 
 
 def show_number(value: float) -> str:
@@ -261,6 +313,105 @@ def question(
     )
 
 
+def ask_for(
+    fields: list[str],
+    counts: dict[str, int],
+    vague: list[str] = (),
+    opener: str = "To plan your trip, could you tell me",
+    region: str | None = None,
+) -> str:
+    """One question for everything that is still open."""
+    if fields == ["country"] and region:
+        return f"Which country is {region} in?"
+
+    if len(fields) == 1:
+        return question(fields[0], counts.get(fields[0], 0), fields[0] in vague)
+
+    parts, left = [], list(fields)
+
+    for pair in PAIRS:
+        if set(pair) <= set(fields) and not set(pair) & set(vague):
+            at = min(left.index(name) for name in pair)
+            left = [name for name in left if name not in pair]
+            left.insert(at, pair)
+
+    for item in left:
+        if isinstance(item, tuple):
+            parts.append(PAIRS[item][0])
+        elif item == "country" and region:
+            parts.append(f"which country {region} is in")
+        elif item in vague and item in VAGUE_PHRASES:
+            parts.append(VAGUE_PHRASES[item])
+        else:
+            parts.append(PHRASES.get(item, f"your preferred {label(item)}"))
+
+    if "budget_amount" in vague and {"budget_amount", "budget_currency"} <= set(left):
+        parts.remove(PHRASES["budget_currency"])
+        parts[parts.index(VAGUE_PHRASES["budget_amount"])] += " (with the currency)"
+
+    if len(left) == 1:
+        text = PAIRS[left[0]][1]
+    else:
+        text = f"{opener} {listed(parts)}?"
+
+    # they keep missing the question, so show what an answer looks like
+    if max(counts.get(name, 0) for name in fields) > STRICT_AFTER:
+        shown = [
+            EXAMPLES[name] for name in fields
+            if name in EXAMPLES and not (name == "budget_currency" and "budget_amount" in fields)
+        ]
+        if shown:
+            text += f" You can answer in one line, like: {', '.join(shown)}."
+
+    return text
+
+
+def hotel_question(fields: list[str], country: str | None, first: bool = True) -> str:
+    """Ask a confirmed trip for everything the hotel search still needs."""
+    confirmed = "Trip confirmed. " if first else ""
+
+    if len(fields) == 1:
+        text = (
+            f"Which city in {country} would you like to stay in?"
+            if fields[0] == "region"
+            else QUESTIONS[fields[0]]
+        )
+        return f"{confirmed}Before I search for hotels: {text}"
+
+    return (
+        f"{confirmed}To search for hotels, I still need to know {listed([PHRASES[f] for f in fields])}. "
+        "You can send it all in one message."
+    )
+
+
+def itinerary_line(message: str) -> str | None:
+    if not re.search(r"\bitinerary\b|\bday[- ]by[- ]day\b|\bdaily plan\b", message.lower()):
+        return None
+
+    return (
+        "The day-by-day itinerary is built on the Itinerary page, from your interests, "
+        "once the trip is confirmed and you have picked a hotel."
+    )
+
+
+def confirmed_lead(
+    before: TripSpec,
+    after: TripSpec,
+    user_message: str,
+    side_answer: str | None = None,
+) -> str:
+    """What to say before the hotels of a confirmed trip: answers, and what was just added."""
+    old, new = describe(before), describe(after)
+    added = [text for name, text in new.items() if name not in old]
+
+    return " ".join(filter(None, [
+        greeting_line(user_message),
+        side_answer,
+        itinerary_line(user_message),
+        f"Noted: {'; '.join(added)}." if added else None,
+    ]))
+
+
 def greeting_line(message: str) -> str | None:
     words = set(
         re.findall(r"[a-z]+", message.lower())
@@ -316,7 +467,8 @@ def change_note(
     )
 
 
-def summary(spec: TripSpec) -> str:
+def describe(spec: TripSpec) -> dict[str, str]:
+    """Every known detail in words."""
     assumed = " (assumed from your last trip)"
 
     def mark(text: str, name: str) -> str:
@@ -326,11 +478,11 @@ def summary(spec: TripSpec) -> str:
             else text
         )
 
-    parts = []
+    parts = {}
 
     # Destination
     if spec.country:
-        parts.append(
+        parts["country"] = (
             f"{spec.country} ({spec.region})"
             if spec.region
             else spec.country
@@ -338,7 +490,7 @@ def summary(spec: TripSpec) -> str:
 
     # Guest nationality
     if spec.guest_nationality:
-        parts.append(
+        parts["guest_nationality"] = (
             mark(
                 describe_nationality(
                     spec.guest_nationality
@@ -354,7 +506,7 @@ def summary(spec: TripSpec) -> str:
             f"day{'s' if spec.num_days != 1 else ''}"
         )
 
-        parts.append(
+        parts["num_days"] = (
             f"{days} from {show_date(spec.start_date)}"
             if spec.start_date
             else days
@@ -368,7 +520,7 @@ def summary(spec: TripSpec) -> str:
             else "in total"
         )
 
-        parts.append(
+        parts["budget_amount"] = (
             (
                 f"{show_number(spec.budget_amount)} "
                 f"{spec.budget_currency or ''} "
@@ -384,7 +536,7 @@ def summary(spec: TripSpec) -> str:
 
         currency = spec.budget_currency or ""
 
-        parts.append(
+        parts["accommodation_budget_amount"] = (
             f"{hotel_budget} {currency} "
             f"{'per person ' if spec.accommodation_budget_scope == 'per_person' else ''}"
             "for accommodation"
@@ -394,20 +546,20 @@ def summary(spec: TripSpec) -> str:
 
     # Number of travellers
     if spec.party_size:
-        parts.append(
+        parts["party_size"] = (
             f"{spec.party_size} "
             f"traveller{'s' if spec.party_size != 1 else ''}"
         )
 
     # Room configuration
     if spec.rooms:
-        parts.append(
+        parts["rooms"] = (
             describe_rooms(spec.rooms)
         )
 
     # Hotel star preferences
     if spec.hotel_stars:
-        parts.append(
+        parts["hotel_stars"] = (
             mark(
                 f"{spec.hotel_stars}-star hotels",
                 "hotel_stars"
@@ -416,7 +568,7 @@ def summary(spec: TripSpec) -> str:
 
     # Minimum guest review score
     if spec.min_review_score is not None:
-        parts.append(
+        parts["min_review_score"] = (
             mark(
                 f"reviews {spec.min_review_score:g}+",
                 "min_review_score"
@@ -425,16 +577,31 @@ def summary(spec: TripSpec) -> str:
 
     # Traveller interests
     if spec.interests:
-        parts.append(
+        parts["interests"] = (
             mark(
                 f"interests: {', '.join(spec.interests)}",
                 "interests"
             )
         )
 
+    return parts
+
+
+def summary(spec: TripSpec) -> str:
+    # The frontend shows its confirm button for a reply with this start and this end.
+    missing = spec.missing_for_hotels()
+
+    # optional, so it never stands in the way of confirming
+    hint = (
+        f"(To find hotels I'll also need to know {listed([PHRASES[f].split(' (')[0] for f in missing])}. "
+        "You can add that now or after confirming.) "
+        if missing
+        else ""
+    )
+
     return (
         f"Here is what I have: "
-        f"{' | '.join(parts)}. Is this right?"
+        f"{' | '.join(describe(spec).values())}. {hint}Is this right?"
     )
 
 
@@ -464,15 +631,7 @@ def build_reply(
         for name in asked
     }
 
-    questions = [
-        question(
-            name,
-            counts[name],
-            name in unclear
-        )
-        for name in asked
-    ]
-
+    learned = decision.spec != before
     parts = []
 
     greeting = greeting_line(user_message)
@@ -490,6 +649,25 @@ def build_reply(
 
     parts.extend(decision.rejected.values())
 
+    plan_line = itinerary_line(user_message)
+
+    if plan_line:
+        parts.append(plan_line)
+
+    opener = "To plan your trip, could you tell me"
+
+    if decision.action == "redirect":
+        opener = "Could you tell me"
+
+    elif learned and not parts and decision.action == "ask":
+        opener = (
+            "Thanks! Could you also tell me"
+            if any(getattr(before, name) is not None for name in EXAMPLES)
+            else f"Sure! {opener}"
+        )
+
+    questions = [ask_for(asked, counts, unclear, opener, decision.spec.region)] if asked else []
+
     if decision.action == "redirect":
 
         if message_type == "non_english":
@@ -497,12 +675,19 @@ def build_reply(
                 "For now I can only chat in English."
             )
 
+        elif re.search(r"\b(?:hotels?|accommodation|hostels?|resorts?)\b", user_message.lower()):
+            parts.append(HOTELS_LATER)
+
         else:
             parts.append(
                 "I can only help with planning your trip."
             )
 
         parts.extend(questions)
+
+        # a side remark must not hide the confirmation we were waiting for
+        if decision.awaiting_confirmation and not questions:
+            parts.append(summary(decision.spec))
 
     elif decision.action == "clarify":
         parts.extend(decision.conflicts)
@@ -512,6 +697,9 @@ def build_reply(
         parts.append("What would you like to change?")
 
     elif decision.action == "ask":
+        if is_unsure(user_message):
+            parts.append("No problem, a rough idea is fine and you can change it later.")
+
         parts.extend(questions)
 
     else:

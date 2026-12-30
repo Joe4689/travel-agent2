@@ -9,19 +9,25 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.decide import Decision, decide
 from agents.extract import StructuredLLM, extract
-from agents.grounding import tidy_extraction
+from agents.form_note import form_note
+from agents.grounding import CHILD_WORDS, FAMILY_WORDS, Message, bare_amount, tidy_extraction
 from agents.merge import MergeResult, merge
-from agents.reply import FALLBACK, build_reply
+from agents.reply import FALLBACK, build_reply, confirmed_lead
 from agents.side_answer import answer_side_question
 from schemas.trip import Extraction, TripSpec
 
 
 ACCOMMODATION = "accommodation_budget_amount"
+# the summary mentioned the hotel budget: "800" alone answers that, "make it 800" doesn't
+BARE_ACCOMMODATION = "bare_accommodation_budget_amount"
 
 
 class ChatState(TypedDict, total=False):
     messages: Annotated[list[dict], operator.add]
+    # the logged-in account, never an ID from the request body
     user_id: str
+    # services/memory.py TravelPreferences as loaded when the chat began; no node reads them yet
+    preferences: dict
     spec: dict
     awaiting_confirmation: bool
     confirmed: bool
@@ -31,6 +37,13 @@ class ChatState(TypedDict, total=False):
     pending: str | None
     # what the traveller really saw, when the chat service replaced the reply
     shown_reply: str | None
+    # the fields that our last message asked for or mentioned as missing
+    asked: list[str]
+    # children were mentioned at some point, so "one room" isn't enough to fill the rooms
+    children: bool
+    # for a confirmed trip: what to say before the hotels, and whether it was confirmed before
+    lead: str
+    was_confirmed: bool
 
     # per turn
     prev_spec: dict
@@ -71,8 +84,24 @@ def _history(state: ChatState) -> list[dict]:
     return earlier
 
 
+def _pending(state: ChatState) -> str | None:
+    if state.get("pending") != BARE_ACCOMMODATION:
+        return state.get("pending")
+    return ACCOMMODATION if bare_amount(Message(_user_message(state))) else None
+
+
+def _next_asked(state: ChatState) -> list[str]:
+    if state["action"] == "confirm":
+        return _spec(state).missing_for_hotels()
+    if state["action"] == "clarify":
+        return state.get("asked") or []
+    return state["fields"]
+
+
 def _next_pending(state: ChatState) -> str | None:
     """Which field a bare amount in the next message would answer."""
+    if state["action"] == "confirm" and ACCOMMODATION in _next_asked(state):
+        return BARE_ACCOMMODATION
     if ACCOMMODATION in state["fields"] and "budget_amount" not in state["fields"]:
         return ACCOMMODATION
     if state["action"] in ("redirect", "clarify"):
@@ -87,7 +116,7 @@ def build_graph(
 ):
     async def extract_node(state: ChatState) -> dict:
         spec = _spec(state)
-        found = await extract(
+        found = form_note(_user_message(state)) or await extract(
             llm,
             _user_message(state),
             spec,
@@ -96,7 +125,10 @@ def build_graph(
             history=_history(state),
         )
         if found is not None:
-            found = tidy_extraction(found, _user_message(state), state.get("pending"))
+            found = tidy_extraction(
+                found, _user_message(state), _pending(state), state.get("asked") or []
+            )
+        words = Message(_user_message(state)).words
         return {
             "spec": _dump(spec),
             "prev_spec": _dump(spec),
@@ -108,6 +140,9 @@ def build_graph(
             "side_answer": None,
             "fields": [],
             "shown_reply": None,
+            "children": state.get("children", False) or bool(words & (CHILD_WORDS | FAMILY_WORDS)),
+            "lead": "",
+            "was_confirmed": state.get("confirmed", False),
         }
 
     def fail_node(state: ChatState) -> dict:
@@ -123,7 +158,9 @@ def build_graph(
             Extraction(**state["extraction"]),
             _user_message(state),
             today(),
-            pending=state.get("pending"),
+            pending=_pending(state),
+            asked=state.get("asked") or [],
+            children=state["children"],
         )
         return {
             "spec": _dump(result.spec),
@@ -149,16 +186,22 @@ def build_graph(
             "conflicts": decision.conflicts,
             "rejected": decision.rejected,
             "awaiting_confirmation": decision.awaiting_confirmation,
-            "confirmed": decision.action == "confirmed",
+            # an unrelated question doesn't undo the confirmation
+            "confirmed": decision.action == "confirmed" or (
+                decision.action == "redirect" and not decision.fields and state.get("confirmed", False)
+            ),
         }
 
     async def side_answer_node(state: ChatState) -> dict:
-        return {"side_answer": await answer_side_question(llm, state["side_question"])}
+        earlier = [m["content"] for m in state["messages"][:-1] if m["role"] == "user"]
+        return {
+            "side_answer": await answer_side_question(
+                llm, state["side_question"], _spec(state), earlier[-1] if earlier else None
+            )
+        }
 
     def needs_side_answer(state: ChatState) -> str:
-        if state.get("side_question") and state["action"] != "confirmed":
-            return "side_answer"
-        return "reply"
+        return "side_answer" if state.get("side_question") else "reply"
 
     def reply_node(state: ChatState) -> dict:
         extraction = Extraction(**state["extraction"])
@@ -178,13 +221,20 @@ def build_graph(
             unclear=extraction.unclear,
             side_answer=state.get("side_answer"),
             user_message=_user_message(state),
-            # asking a side question isn't ignoring ours, so don't count it
-            count_asks=not state.get("side_question"),
+            # asking a side question or answering a part isn't ignoring ours, so don't count it
+            count_asks=not state.get("side_question") and state["spec"] == state["prev_spec"],
         )
+        lead = ""
+        if state["action"] == "confirmed":
+            lead = confirmed_lead(
+                _spec(state, "prev_spec"), _spec(state), _user_message(state), state.get("side_answer")
+            )
         return {
             "reply": reply.text,
             "ask_counts": reply.ask_counts,
             "pending": _next_pending(state),
+            "asked": _next_asked(state),
+            "lead": lead,
             "messages": [{"role": "assistant", "content": reply.text}],
         }
 
@@ -213,16 +263,22 @@ def _config(session_id: str) -> dict:
     return {"configurable": {"thread_id": session_id}}
 
 
-async def run_turn(graph, session_id: str, message: str, user_id: str | None = None) -> ChatState:
+async def run_turn(
+    graph, session_id: str, message: str, user_id: str | None = None, preferences: dict | None = None
+) -> ChatState:
     turn: ChatState = {"messages": [{"role": "user", "content": message}]}
     if user_id:
         turn["user_id"] = user_id
+    if preferences:
+        turn["preferences"] = preferences
     # one save per turn is enough; the default saves after every step
     return await graph.ainvoke(turn, config=_config(session_id), durability="exit")
 
 
-async def note_shown_reply(graph, session_id: str, reply: str, pending: str | None = None) -> None:
+async def note_shown_reply(
+    graph, session_id: str, reply: str, pending: str | None = None, asked: list[str] | None = None
+) -> None:
     """Record the reply the traveller saw, so the next message is read as its answer."""
     await graph.aupdate_state(
-        _config(session_id), {"shown_reply": reply, "pending": pending}, as_node="reply"
+        _config(session_id), {"shown_reply": reply, "pending": pending, "asked": asked or []}, as_node="reply"
     )

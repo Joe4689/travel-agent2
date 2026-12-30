@@ -2,7 +2,7 @@ import logging
 
 from fastapi import APIRouter, Depends, Request
 
-from core.security import chat_owner, limit_chat, limit_plan, require_access_key
+from core.security import current_user, limit_chat, limit_plan, require_access_key
 from schemas.chat import ChatRequest
 from schemas.plan import (
     ChatPlanTestRequest,
@@ -10,12 +10,15 @@ from schemas.plan import (
     FrontendTripPlanResponse,
     PlanRequest,
 )
+from schemas.user import User
 from services.chat_service import ChatService
 from services.place_recommendations import GeoapifyPlanService, PlanServiceError
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(dependencies=[Depends(require_access_key), Depends(limit_plan)])
+router = APIRouter(
+    dependencies=[Depends(require_access_key), Depends(current_user)]
+)
 # left out of the app unless ENABLE_TEST_ENDPOINTS is on
 test_router = APIRouter(dependencies=[Depends(require_access_key), Depends(limit_chat)])
 
@@ -43,7 +46,7 @@ def get_plan_service(request: Request) -> GeoapifyPlanService:
 )
 async def chat_plan_test(
     body: ChatPlanTestRequest,
-    owner: str = Depends(chat_owner),
+    user: User = Depends(current_user),
     chat_service: ChatService = Depends(get_chat_service),
     plan_service: GeoapifyPlanService = Depends(get_plan_service),
 ) -> ChatPlanTestResponse:
@@ -51,9 +54,8 @@ async def chat_plan_test(
         ChatRequest(
             session_id=body.session_id,
             message=body.message,
-            user_id=body.user_id,
         ),
-        owner=owner,
+        user_id=user.user_id,
     )
 
     if chat_result.status != "confirmed" or chat_result.trip_spec is None:
@@ -102,7 +104,7 @@ async def chat_plan_test(
             activity_preferences=body.activity_preferences,
         )
     except PlanServiceError as exc:
-        logger.warning("daily plan failed for session %s: %s", body.session_id, exc.message)
+        logger.warning("daily plan failed for session %r: %s", body.session_id, exc.message)
         return ChatPlanTestResponse(
             reply=chat_result.reply,
             status=chat_result.status,
@@ -139,8 +141,11 @@ async def chat_plan_test(
 )
 async def create_plan(
     body: PlanRequest,
+    request: Request,
     plan_service: GeoapifyPlanService = Depends(get_plan_service),
 ) -> FrontendTripPlanResponse:
+    # here and not above, so that a refused or invalid request doesn't use up the daily limit
+    limit_plan(request)
     testing_plan = await plan_service.build_plan(
         city=body.city,
         country=body.country,

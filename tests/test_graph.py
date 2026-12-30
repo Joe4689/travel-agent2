@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 
 from agents.graph import build_graph, run_turn
-from agents.reply import CONFIRMED, FALLBACK, QUESTIONS
+from agents.reply import CONFIRMED, FALLBACK
 from core.exceptions import LLMClientError
 from tests.fakes import CHAT as ANSWERS
 from tests.fakes import FakeLLM, trip
@@ -26,7 +26,7 @@ def chat():
 
 async def test_the_four_turn_example_from_the_guide(chat):
     s = await chat("7 days in Italy, 1500 euros, 4 stars")
-    assert s["reply"] == f"{QUESTIONS['start_date']} {QUESTIONS['party_size']}"
+    assert s["reply"] == "Sure! To plan your trip, could you tell me your start date and the number of travellers?"
     assert s["confirmed"] is False
 
     s = await chat("June 10, 2 people")
@@ -68,7 +68,7 @@ async def test_the_bots_last_question_is_given_to_the_model(chat):
     await chat("7 days in Italy, 1500 euros, 4 stars")
     await chat("two")
     system_prompt = chat.llm.calls[-1][0]["content"]
-    assert QUESTIONS["party_size"] in system_prompt
+    assert "could you tell me your start date and the number of travellers?" in system_prompt
 
 
 async def test_off_topic_after_the_summary_then_yes_confirms(chat):
@@ -76,7 +76,9 @@ async def test_off_topic_after_the_summary_then_yes_confirms(chat):
     await chat("June 10, 2 people")
 
     s = await chat("what's the capital of France?")
-    assert s["reply"] == "I can only help with planning your trip."
+    # the summary comes along, so there is still something to say yes to
+    assert s["reply"].startswith("I can only help with planning your trip. Here is what I have: Italy")
+    assert s["reply"].endswith("Is this right?")
     assert s["awaiting_confirmation"] is True
 
     s = await chat("yes")
@@ -94,7 +96,10 @@ async def test_no_after_the_summary(chat):
 async def test_yes_before_anything_is_known_does_not_confirm(chat):
     s = await chat("yes")
     assert s["confirmed"] is False
-    assert s["reply"] == f"{QUESTIONS['country']} {QUESTIONS['start_date']}"
+    assert s["reply"] == (
+        "To plan your trip, could you tell me where you'd like to go, your travel dates, "
+        "your approximate budget (with the currency) and the number of travellers?"
+    )
 
 
 async def test_old_chat_with_a_passed_start_date():
@@ -141,7 +146,8 @@ async def test_side_question_is_answered_and_the_chat_goes_on(chat):
     await chat("7 days in Italy, 1500 euros, 4 stars")
     s = await chat("is Rome nice in winter?")
     assert s["reply"] == (
-        f"It's lovely that time of year. {QUESTIONS['start_date']} {QUESTIONS['party_size']}"
+        "It's lovely that time of year. "
+        "To plan your trip, could you tell me your start date and the number of travellers?"
     )
     assert s["spec"]["region"] == "Rome"
     assert chat.llm.side_calls[-1][-1]["content"] == "Is Rome nice in winter?"
@@ -156,7 +162,10 @@ async def test_side_answer_with_a_price_is_replaced(chat):
 async def test_side_answer_failing_still_gives_the_normal_reply(chat):
     chat.llm.side_answers["Is Rome nice in winter?"] = LLMClientError("down")
     s = await chat("is Rome nice in winter?")
-    assert s["reply"] == f"{QUESTIONS['start_date']} {QUESTIONS['num_days']}"
+    assert s["reply"] == (
+        "Sure! To plan your trip, could you tell me your travel dates, "
+        "your approximate budget (with the currency) and the number of travellers?"
+    )
 
 
 async def test_side_questions_do_not_count_as_ignoring_ours(chat):
@@ -164,8 +173,8 @@ async def test_side_questions_do_not_count_as_ignoring_ours(chat):
     await chat("7 days in Italy, 1500 euros, 4 stars")
     for _ in range(4):
         s = await chat("is Rome nice in winter?")
-    assert QUESTIONS["start_date"] in s["reply"]
-    assert "Please reply with" not in s["reply"]
+    assert "could you tell me your start date" in s["reply"]
+    assert "You can answer in one line" not in s["reply"]
 
 
 async def test_no_side_call_without_a_question(chat):
@@ -176,3 +185,24 @@ async def test_no_side_call_without_a_question(chat):
 async def test_state_is_plain_json(chat):
     s = await chat("7 days in Italy, 1500 euros, 4 stars")
     json.dumps(s)
+
+
+async def test_form_without_ai(chat):
+    state = await chat("The destination is Rome, Italy. The trip starts on June 10, 2027. "
+                       "The trip is 5 days. There are 2 travelers. My trip budget is 2000 EUR in total.")
+    spec = state["spec"]
+    assert (spec["region"], spec["country"], spec["start_date"], spec["num_days"],
+            spec["party_size"], spec["budget_amount"], spec["budget_currency"]) == (
+                "Rome", "Italy", "2027-06-10", 5, 2, 2000, "EUR")
+    assert state["awaiting_confirmation"]
+    edited = await chat("The trip is 7 days.")
+    assert edited["spec"]["num_days"] == 7
+    assert edited["spec"]["country"] == "Italy"
+
+
+async def test_composer_example(chat):
+    state = await chat("Rome, Italy for 5 days from 10 June 2027, 2 travelers, 2,000 EUR total")
+    spec = state["spec"]
+    assert spec["budget_amount"] == 2000
+    assert spec["region"] == "Rome"
+    assert state["awaiting_confirmation"]

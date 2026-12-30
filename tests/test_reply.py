@@ -12,7 +12,7 @@ from agents.reply import (
     question,
     summary,
 )
-from schemas.trip import FieldName, TripSpec
+from schemas.trip import REQUIRED_FIELDS, FieldName, TripSpec
 
 FULL = TripSpec(
     country="Italy",
@@ -43,10 +43,49 @@ def test_field_without_a_question_gets_a_general_one():
     assert question("budget_scope", 1, vague=False) == "Could you tell me your preferred budget scope?"
 
 
-def test_empty_form_asks_two_questions():
+def test_several_missing_details_are_one_question():
     r = reply("ask", fields=["country", "start_date"])
-    assert r.text == f"{QUESTIONS['country']} {QUESTIONS['start_date']}"
+    assert r.text == "To plan your trip, could you tell me where you'd like to go and your start date?"
     assert r.ask_counts == {"country": 1, "start_date": 1}
+
+
+def test_the_empty_form_is_one_short_sentence():
+    r = reply("ask", fields=list(REQUIRED_FIELDS))
+    assert r.text == (
+        "To plan your trip, could you tell me where you'd like to go, your travel dates, "
+        "your approximate budget (with the currency) and the number of travellers?"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "text"),
+    [
+        (["start_date", "num_days"], "What are your travel dates? For example, 10 June to 15 June."),
+        (["budget_amount", "budget_currency"],
+         "What is your approximate budget for the trip, and in which currency?"),
+        (["party_size"], QUESTIONS["party_size"]),
+    ],
+)
+def test_one_topic_is_a_plain_question(fields, text):
+    assert reply("ask", fields=fields).text == text
+
+
+def test_a_city_without_a_country_is_not_asked_again():
+    spec = TripSpec(region="Springfield")
+    assert reply("ask", spec, fields=["country"]).text == "Which country is Springfield in?"
+    assert "which country Springfield is in and your start date" in reply(
+        "ask", spec, fields=["country", "start_date"]).text
+
+
+def test_ignored_questions_show_an_example_answer():
+    fields = ["start_date", "num_days", "budget_amount", "budget_currency"]
+    r = reply("ask", fields=fields, counts=dict.fromkeys(fields, 3))
+    assert r.text.endswith("You can answer in one line, like: 10 June, 5 days, 1500 EUR.")
+
+
+def test_not_knowing_yet_is_fine():
+    r = reply("ask", fields=["num_days"], user_message="I'm not sure yet")
+    assert r.text == f"No problem, a rough idea is fine and you can change it later. {QUESTIONS['num_days']}"
 
 
 def test_vague_answer_gets_a_more_helpful_question():
@@ -73,7 +112,9 @@ def test_counts_reset_for_fields_not_asked():
 def test_summary_of_a_full_form():
     assert summary(FULL) == (
         "Here is what I have: Italy | 7 days from 10 June 2027 | 1,500 EUR in total | "
-        "2 travellers. Is this right?"
+        "2 travellers. (To find hotels I'll also need to know the city you'd like to stay in, "
+        "your accommodation budget for the whole stay, how everyone is split into rooms and "
+        "your nationality. You can add that now or after confirming.) Is this right?"
     )
 
 

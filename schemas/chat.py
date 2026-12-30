@@ -11,7 +11,8 @@ class ChatRequest(BaseModel):
 
     session_id: str = Field(min_length=8, max_length=100)
     message: str = Field(min_length=1, max_length=1000)
-    user_id: str | None = Field(default=None, max_length=100)
+    # ignored: the traveller is the one who is logged in
+    user_id: str | None = Field(default=None, max_length=100, deprecated=True)
 
 
 class HotelRecommendation(BaseModel):

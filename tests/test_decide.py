@@ -2,7 +2,7 @@ from datetime import date
 
 from agents.decide import decide
 from agents.merge import MergeResult, merge
-from schemas.trip import Extraction, TripSpec
+from schemas.trip import REQUIRED_FIELDS, Extraction, RoomOccupancy, TripSpec
 
 TODAY = date(2026, 11, 21)
 
@@ -25,16 +25,16 @@ def run(spec, extraction=None, *, prev=None, awaiting=False, rejected=None, conf
     return decide(merged, prev if prev is not None else spec, extraction or said(), awaiting, TODAY)
 
 
-def test_empty_form_asks_for_country_and_start_date():
+def test_empty_form_asks_for_everything_at_once():
     d = run(TripSpec())
     assert d.action == "ask"
-    assert d.fields == ["country", "start_date"]
+    assert d.fields == list(REQUIRED_FIELDS)
     assert d.awaiting_confirmation is False
 
 
 def test_missing_fields_are_asked_in_order():
     spec = FULL.model_copy(update={"num_days": None, "party_size": None, "budget_currency": None})
-    assert run(spec).fields == ["num_days", "budget_currency"]
+    assert run(spec).fields == ["num_days", "budget_currency", "party_size"]
 
 
 def test_refused_value_is_asked_first():
@@ -46,13 +46,13 @@ def test_refused_value_is_asked_first():
 def test_vague_value_comes_before_other_missing_fields():
     spec = TripSpec(country="Italy")
     d = run(spec, said(unclear=["budget_amount"]))
-    assert d.fields == ["budget_amount", "start_date"]
+    assert d.fields == ["budget_amount", "start_date", "num_days", "budget_currency", "party_size"]
 
 
 def test_unclear_optional_field_is_not_asked():
     # from a real chat: the bot asked for a city it didn't need
     d = run(TripSpec(country="United Kingdom", num_days=5), said(unclear=["start_date", "region"]))
-    assert d.fields == ["start_date", "budget_amount"]
+    assert d.fields == ["start_date", "budget_amount", "budget_currency", "party_size"]
 
 
 def test_unclear_flag_on_a_known_field_is_ignored():
@@ -133,6 +133,24 @@ def test_change_after_confirming_reopens_the_trip():
     d = confirmed_run(new, said(), prev=FULL)
     assert d.action == "confirm"
     assert d.awaiting_confirmation is True
+
+
+def test_adding_a_detail_after_confirming_does_not_ask_to_confirm_again():
+    new = FULL.model_copy(update={"region": "Rome", "accommodation_budget_amount": 800, "guest_nationality": "EG"})
+    assert confirmed_run(new, said(), prev=FULL).action == "confirmed"
+
+
+def test_hotel_details_never_block_the_confirmation():
+    assert FULL.missing_for_hotels() == ["region", "accommodation_budget_amount", "rooms", "guest_nationality"]
+    assert run(FULL, prev=TripSpec()).action == "confirm"
+    assert run(FULL, said("yes"), awaiting=True).action == "confirmed"
+
+
+def test_someone_alone_gets_one_room_and_a_bigger_group_is_asked_again():
+    alone = run(FULL.model_copy(update={"party_size": 1})).spec
+    assert alone.rooms == [RoomOccupancy(adults=1)]
+    grown = run(alone.model_copy(update={"party_size": 3}), prev=alone)
+    assert grown.spec.rooms is None and not grown.rejected
 
 
 def test_no_after_confirming_asks_what_to_change():
