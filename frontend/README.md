@@ -33,6 +33,15 @@ By default, the browser calls `/api/chat` on its own origin. The Vite developmen
 
 Copy the frontend `.env.example` to `.env.local` to set `API_PROXY_TARGET` for a different FastAPI origin or `VITE_API_BASE_URL` for a different browser-visible base. For a deployed build, configure the hosting proxy to forward `/api/chat` to FastAPI `/chat`. An absolute, cross-origin API base requires CORS support from the backend.
 
+## Test
+
+```powershell
+npm.cmd run typecheck
+npm.cmd test
+```
+
+The tests replace the backend, so they need no FastAPI, Ollama or API keys. GitHub Actions runs them on every push.
+
 ## Build
 
 ```powershell
