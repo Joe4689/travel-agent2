@@ -133,6 +133,31 @@ export function money(amount: number | string, currency: string | null) {
   return currency ? currency + ' ' + value : value
 }
 
+const regionNames = new Intl.DisplayNames(['en'], { type: 'region' })
+const currencyNames = new Intl.DisplayNames(['en'], { type: 'currency' })
+
+export function countryName(code: string) {
+  return regionNames.of(code) ?? code
+}
+
+export function currencyName(code: string) {
+  return currencyNames.of(code) ?? code
+}
+
+export function roomLines(trip: TripSpec | null) {
+  return (trip?.rooms ?? []).map((room, index) => 'Room ' + (index + 1) + ': ' + plural(room.adults, 'adult') +
+    (room.children_ages.length ? ', ' + (room.children_ages.length === 1 ? 'child aged ' : 'children aged ') + room.children_ages.join(', ') : ''))
+}
+
+export function lodgingLabel(trip: TripSpec | null) {
+  return trip?.accommodation_budget_amount == null ? '' : money(trip.accommodation_budget_amount, trip.budget_currency) +
+    (trip.accommodation_budget_scope === 'per_person' ? ' per person' : ' total')
+}
+
+export function Lines({ items }: { items: string[] }) {
+  return items.map(item => <span className="line" key={item}>{item}</span>)
+}
+
 export function plural(value: number, noun: string) {
   return value + ' ' + noun + (value === 1 ? '' : 's')
 }

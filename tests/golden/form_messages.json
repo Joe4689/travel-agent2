@@ -1,0 +1,91 @@
+[
+  {
+    "name": "every field on an empty trip",
+    "trip": {},
+    "changes": {
+      "city": "Rome", "country": "Italy", "start": "2027-06-10", "days": "4",
+      "rooms": [{"adults": "2", "ages": ["0", "9"]}, {"adults": "1", "ages": []}],
+      "nationality": "EG", "budget": "2000", "currency": "GBP", "lodging": "450.50", "lodgingScope": "per_person",
+      "interests": ["food", "nature"]
+    },
+    "message": "The destination is Rome, Italy. The trip starts on June 10, 2027. The trip is 4 days. There are 5 travelers. Room 1: 2 adults and children aged 0 and 9. Room 2: 1 adult. My nationality is EG. My trip budget is 2000 GBP in total. My accommodation budget is 450.5 GBP per person for the full stay. We love food and nature.",
+    "extraction": {
+      "message_type": "trip_info",
+      "updates": {
+        "region": "Rome", "country": "Italy", "start_date": "2027-06-10", "num_days": 4, "party_size": 5,
+        "rooms": [{"count": 1, "adults": 2, "children_ages": [0, 9]}, {"count": 1, "adults": 1, "children_ages": []}],
+        "guest_nationality": "EG", "budget_amount": 2000, "budget_scope": "total", "budget_currency": "GBP",
+        "accommodation_budget_amount": 450.5
+      },
+      "interests_add": ["food", "nature"]
+    },
+    "saved": {
+      "region": "Rome", "country": "Italy", "start_date": "2027-06-10", "num_days": 4, "party_size": 5,
+      "rooms": [{"adults": 2, "children_ages": [0, 9]}, {"adults": 1, "children_ages": []}],
+      "guest_nationality": "EG", "budget_amount": 2000, "budget_scope": "total", "budget_currency": "GBP",
+      "accommodation_budget_amount": 450.5, "accommodation_budget_scope": "per_person", "interests": ["food", "nature"]
+    }
+  },
+  {
+    "name": "identical rooms that the model groups",
+    "trip": {"party_size": 2},
+    "changes": {"rooms": [{"adults": "2", "ages": []}, {"adults": "2", "ages": []}, {"adults": "2", "ages": []}]},
+    "message": "There are 6 travelers. Room 1: 2 adults. Room 2: 2 adults. Room 3: 2 adults.",
+    "extraction": {"message_type": "trip_info", "updates": {"party_size": 6, "rooms": [{"count": 3, "adults": 2, "children_ages": []}]}},
+    "saved": {
+      "party_size": 6,
+      "rooms": [{"adults": 2, "children_ages": []}, {"adults": 2, "children_ages": []}, {"adults": 2, "children_ages": []}]
+    }
+  },
+  {
+    "name": "one adult with one child, for a known group size",
+    "trip": {"party_size": 2},
+    "changes": {"rooms": [{"adults": "1", "ages": ["5"]}]},
+    "message": "Room 1: 1 adult and a child aged 5.",
+    "extraction": {"message_type": "trip_info", "updates": {"rooms": [{"count": 1, "adults": 1, "children_ages": [5]}]}},
+    "saved": {"party_size": 2, "rooms": [{"adults": 1, "children_ages": [5]}]}
+  },
+  {
+    "name": "an accommodation total leaves a per-person trip budget alone",
+    "trip": {"budget_amount": 2000, "budget_scope": "per_person", "budget_currency": "GBP", "party_size": 2},
+    "changes": {"lodging": "900"},
+    "message": "My accommodation budget is 900 GBP for the full stay.",
+    "extraction": {"message_type": "trip_info", "updates": {"accommodation_budget_amount": 900, "budget_currency": "GBP"}},
+    "saved": {"budget_amount": 2000, "budget_scope": "per_person", "accommodation_budget_amount": 900, "accommodation_budget_scope": "total"}
+  },
+  {
+    "name": "only the accommodation scope",
+    "trip": {"budget_amount": 2000, "budget_currency": "GBP", "accommodation_budget_amount": 450, "party_size": 2},
+    "changes": {"lodgingScope": "per_person"},
+    "message": "My accommodation budget is 450 GBP per person for the full stay.",
+    "extraction": {
+      "message_type": "trip_info",
+      "updates": {"accommodation_budget_amount": 450, "budget_currency": "GBP", "budget_scope": "per_person"}
+    },
+    "saved": {"budget_scope": "total", "accommodation_budget_amount": 450, "accommodation_budget_scope": "per_person"}
+  },
+  {
+    "name": "only the currency, which the backend reads without the model",
+    "trip": {"budget_amount": 2000, "budget_currency": "GBP"},
+    "changes": {"currency": "TRY"},
+    "message": "Change my budget currency to TRY.",
+    "extraction": {"message_type": "off_topic"},
+    "saved": {"budget_currency": "TRY", "budget_amount": null}
+  },
+  {
+    "name": "a currency next to another change",
+    "trip": {},
+    "changes": {"city": "Fes", "currency": "MAD"},
+    "message": "The destination city is Fes. My budget currency is MAD.",
+    "extraction": {"message_type": "trip_info", "updates": {"region": "Fes", "budget_currency": "MAD"}},
+    "saved": {"region": "Fes", "budget_currency": "MAD"}
+  },
+  {
+    "name": "interests added and removed",
+    "trip": {"interests": ["shopping", "food"]},
+    "changes": {"interests": ["food", "history", "adventure", "beaches"]},
+    "message": "We love history, adventure and beaches. We are not interested in shopping.",
+    "extraction": {"message_type": "trip_info", "interests_add": ["history", "adventure", "beaches"], "interests_remove": ["shopping"]},
+    "saved": {"interests": ["food", "history", "adventure", "beaches"]}
+  }
+]
