@@ -335,6 +335,22 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
 .comparison .button { margin-top: 12px; }
 .comparison tbody tr:last-child > * { border-bottom: 0; }
 .comparison tr > :last-child { border-inline-end: 0; }
+.plan-notice { display: flex; gap: 12px; border-left: 2px solid var(--sand); }
+.plan-notice h2 { margin-bottom: 4px; }
+.days { display: grid; gap: 24px; }
+.day { scroll-margin-top: 112px; }
+.day-heading, .day-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; padding: 16px clamp(16px, 3vw, 24px); }
+.day-heading { border-bottom: 1px solid var(--border); }
+.day-footer { background: var(--low); border-top: 1px solid var(--border); }
+.stops { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stops li { display: grid; gap: 8px; align-content: start; min-width: 0; padding: 16px clamp(16px, 3vw, 24px); overflow-wrap: anywhere; }
+.stops li:nth-child(even) { border-left: 1px solid var(--border); }
+.stops li:nth-child(n + 3) { border-top: 1px solid var(--border); }
+.stops h3 { margin-block: 8px 4px; }
+.stops .address { margin-bottom: 4px; }
+.leg { display: flex; gap: 6px; font-size: .875rem; color: var(--muted); }
+.leg .icon { font-size: 1.05rem; margin-top: 2px; }
+.stops .leg { margin-bottom: 10px; }
 .overview-hero .trip-banner { min-height: 288px; }
 .milestones { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .milestones li { display: flex; gap: 8px; padding: 12px; background: var(--low); border: 1px solid var(--border); border-radius: 4px; overflow-wrap: anywhere; }
@@ -379,6 +395,9 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
   .workspace-nav nav { gap: 20px; padding-inline: 3px; }
   .workspace-nav nav a { font-size: .8125rem; }
   .overview-hero .trip-banner { min-height: 220px; }
+  .stops { grid-template-columns: minmax(0, 1fr); }
+  .stops li:nth-child(even) { border-left: 0; }
+  .stops li + li { border-top: 1px solid var(--border); }
 }
 
 @media (max-width: 440px) {
