@@ -29,9 +29,9 @@ Open the Vite URL printed in the terminal (normally http://localhost:5173). Use 
 
 ## API configuration
 
-By default, the browser calls `/api/chat` on its own origin. The Vite development and preview proxy removes `/api` and forwards the request to FastAPI's `POST /chat` at `http://127.0.0.1:8000`.
+By default, the browser calls `/api/chat`, `/api/plan` and `/api/health` on its own origin. The Vite development and preview proxy removes `/api` and forwards each request to FastAPI at `http://127.0.0.1:8000`, so `/api/chat` becomes `/chat`.
 
-Copy the frontend `.env.example` to `.env.local` to set `API_PROXY_TARGET` for a different FastAPI origin or `VITE_API_BASE_URL` for a different browser-visible base. For a deployed build, configure the hosting proxy to forward `/api/chat` to FastAPI `/chat`. An absolute, cross-origin API base requires CORS support from the backend.
+Copy the frontend `.env.example` to `.env.local` to set `API_PROXY_TARGET` for a different FastAPI origin or `VITE_API_BASE_URL` for a different browser-visible base. For a deployed build, configure the hosting proxy to forward everything under `/api/` to FastAPI in the same way, and to allow up to three minutes for an answer. An absolute, cross-origin API base requires CORS support from the backend.
 
 ## Test
 
@@ -58,7 +58,9 @@ Use the planner to send a note or submit travel details. The details form writes
 
 Hotel search works for the cities and currencies that the backend supports. It needs a city, nationality, rooms, an accommodation budget for the full stay and a trip of at least two days. Offers come in the AI's order, each with its reason, when the traveler named interests; otherwise by guest score. Compare up to three returned offers, or select one to include its quote in the trip and budget views. Selection is local to the browser tab and does not place a booking. The budget balance subtracts the selected stay from the group budget. Other trip costs are unestimated.
 
-Daily itinerary is a future experience. Account settings and saved trips from the Stitch reference have no backend support.
+The **Itinerary** page creates a day-by-day plan with `POST /plan` for a confirmed trip of up to 14 days and a selected hotel. It needs `GEOAPIFY_API_KEY` in the backend's `.env`. The plan is only created on request, because the backend allows 5 a minute and 10 a day by default. It is kept in session storage, so it survives a refresh, and it is only shown for the trip and hotel it was made for.
+
+Account settings and saved trips from the Stitch reference have no backend support.
 
 ## Photography
 

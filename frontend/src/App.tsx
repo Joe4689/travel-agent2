@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { checkHealth, sendChat, type Hotel, type TripSpec } from './api'
-import { Empty, Header, Heading, Landing } from './design'
+import { checkHealth, createPlan, sendChat, type DailyPlan, type Hotel, type TripSpec } from './api'
+import { Header, Landing } from './design'
 import { DestinationDetails } from './DestinationDetails'
 import { destinations, destinationLink, type DestinationGuide } from './destinations'
+import { Itinerary, planFailure, planRequest } from './itinerary'
 import { Budget, Comparison, Hotels, Overview } from './journey'
 import { Confirmation, Planner, type Status, type Turn } from './planning'
 
@@ -16,6 +17,8 @@ type Session = {
   hotels: Hotel[]
   selectedHotelId?: string
   comparisonIds?: string[]
+  // the key is the request that the plan answers, so that a changed trip or hotel doesn't show it
+  itinerary?: { key: string; plan: DailyPlan }
 }
 
 function newSession(): Session {
@@ -56,6 +59,8 @@ export function App() {
   const [online, setOnline] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [lodging, setLodging] = useState(false)
+  const [planning, setPlanning] = useState<{ key: string; error: string } | null>(null)
+  const latestPlan = useRef('')
   const composer = useRef<HTMLTextAreaElement>(null)
   const activeRequest = useRef(false)
   const destinationGuide = destinations.find(guide => destinationLink(guide) === page)
@@ -166,6 +171,8 @@ export function App() {
     setPlanningDestination(null)
     setError('')
     setLodging(false)
+    setPlanning(null)
+    latestPlan.current = ''
     window.location.hash = 'planner'
     composer.current?.focus()
   }
@@ -197,6 +204,30 @@ export function App() {
     window.location.hash = 'overview'
   }
 
+  const selected = session.hotels.find(hotel => hotel.hotel_id === session.selectedHotelId)
+  const itineraryRequest = planRequest(session.trip, session.status, selected)
+  const itineraryKey = itineraryRequest ? JSON.stringify(itineraryRequest) : ''
+  const plan = itineraryKey && session.itinerary?.key === itineraryKey ? session.itinerary.plan : undefined
+
+  async function createItinerary() {
+    if (!itineraryRequest || latestPlan.current === itineraryKey) return
+    const key = itineraryKey
+    latestPlan.current = key
+    setPlanning({ key, error: '' })
+    let error = ''
+    try {
+      const created = await createPlan(itineraryRequest)
+      // a newer request or a new trip has replaced this one
+      if (latestPlan.current !== key) return
+      setSession(current => ({ ...current, itinerary: { key, plan: created } }))
+    } catch (failure) {
+      if (latestPlan.current !== key) return
+      error = planFailure(failure)
+    }
+    latestPlan.current = ''
+    setPlanning(error ? { key, error } : null)
+  }
+
   const reply = session.turns.at(-1)?.reply
   const lastAppliedReply = session.turns.slice().reverse().find(turn => !turn.failed)?.reply
   // The API exposes collecting for both collection and review. Only show the
@@ -204,7 +235,6 @@ export function App() {
   const canReview = session.status === 'collecting' &&
     !!lastAppliedReply?.includes('Here is what I have:') && lastAppliedReply.endsWith('Is this right?')
   const compared = session.hotels.filter(hotel => session.comparisonIds?.includes(hotel.hotel_id))
-  const selected = session.hotels.find(hotel => hotel.hotel_id === session.selectedHotelId)
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => {
@@ -226,12 +256,11 @@ export function App() {
         {page === 'hotels' && <Hotels trip={session.trip} hotels={session.hotels} status={session.status} reply={lastAppliedReply}
           compared={compared} selected={selected} onCompare={compare} onSelect={select} onPreferences={editAccommodation} />}
         {page === 'compare' && <Comparison hotels={compared} trip={session.trip} selected={selected} onSelect={select} />}
-        {page === 'overview' && <Overview trip={session.trip} status={session.status} selected={selected} />}
+        {page === 'overview' && <Overview trip={session.trip} status={session.status} selected={selected} plan={plan} />}
         {page === 'budget' && <Budget trip={session.trip} selected={selected} />}
-        {page === 'itinerary' && <div className="stack">
-          <Heading eyebrow="Future experience" title="Daily itinerary">Day-by-day activities and route planning will appear here when itinerary planning is available.</Heading>
-          <Empty icon="calendar_month" title="Itinerary planning is coming later"><a href="#overview" className="button outline">Return to trip overview</a></Empty>
-        </div>}
+        {page === 'itinerary' && <Itinerary trip={session.trip} status={session.status} selected={selected} plan={plan}
+          pending={planning?.key === itineraryKey && !planning.error} error={planning?.key === itineraryKey ? planning.error : ''}
+          onCreate={() => void createItinerary()} />}
       </main>
     </>}
   </>

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Hotel, TripSpec } from './api'
+import type { DailyPlan, Hotel, TripSpec } from './api'
 import { dateRange, destination, Empty, Heading, Icon, money, plural, TripBanner } from './design'
 import type { Status } from './planning'
 
@@ -148,13 +148,13 @@ function budgetNumbers(trip: TripSpec | null, hotel?: Hotel) {
   return { cap, stay, balance }
 }
 
-export function Overview({ trip, status, selected }: { trip: TripSpec | null; status: Status; selected?: Hotel }) {
+export function Overview({ trip, status, selected, plan }: { trip: TripSpec | null; status: Status; selected?: Hotel; plan?: DailyPlan }) {
   const { cap, balance } = budgetNumbers(trip, selected)
   const milestones = [
     ['Trip brief', trip ? 'Details started' : 'Awaiting your first note', !!trip],
     ['Details confirmed', status === 'confirmed' ? 'Confirmed by the concierge' : 'Awaiting confirmation', status === 'confirmed'],
     ['Hotel selected', selected?.name ?? 'No stay selected', !!selected],
-    ['Daily itinerary', 'Future experience', false],
+    ['Daily itinerary', plan ? plural(plan.days.length, 'day') + ' planned' : 'Not created yet', !!plan],
   ] as const
   return <div className="stack">
     <section className="overview-hero card"><TripBanner trip={trip} heading="h1" label={status === 'confirmed' ? 'Confirmed journey' : 'Trip overview'}>

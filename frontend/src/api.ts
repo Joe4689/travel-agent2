@@ -42,9 +42,66 @@ export interface ChatResponse {
   hotels: Hotel[]
 }
 
+export interface PlanRequest {
+  city: string
+  country: string
+  num_days: number
+  start_date: string | null
+  interests: TripSpec['interests']
+  hotel_id: string
+  hotel_name: string
+  latitude: number | null
+  longitude: number | null
+}
+
+export interface PlanPlace {
+  id: string
+  name: string
+  type: 'restaurant' | 'mall' | 'attraction'
+  address: string
+  opening_hours: string | null // as OpenStreetMap writes them, such as Mo-Su 09:00-19:00
+  website: string | null
+  cuisine: string | null
+  famous: boolean
+}
+
+export interface TravelLeg {
+  walk_distance_meters: number | null
+  walk_time_minutes: number | null
+  drive_distance_meters: number | null
+  drive_time_minutes: number | null
+}
+
+export interface PlanSlot {
+  time_of_day: 'morning' | 'lunch' | 'afternoon' | 'dinner'
+  place: PlanPlace
+  travel_from_previous: TravelLeg | null
+}
+
+export interface DayPlan {
+  day: number
+  date: string | null
+  slots: PlanSlot[] // a part of the day without a place is left out
+  return_to_hotel: TravelLeg | null
+  total_walk_distance_meters: number | null
+  total_walk_time_minutes: number | null
+  total_drive_distance_meters: number | null
+  total_drive_time_minutes: number | null
+}
+
+/** The parts of the POST /plan answer that the page shows. */
+export interface DailyPlan {
+  status: 'ready' | 'partial'
+  warnings: string[]
+  anchor_hotel: { name: string }
+  days: DayPlan[]
+}
+
 // The local model can take a while on a cold start, so allow a generous wait.
 const chatTimeout = 180_000
 const healthTimeout = 5_000
+// Finding a city's famous sights alone can take over a minute when the map service is slow.
+const planTimeout = 180_000
 
 const unreachable = 'Could not reach the travel planner. Check that the backend is running and try again.'
 
@@ -209,6 +266,89 @@ export async function sendChat(sessionId: string, message: string): Promise<Chat
   }
   const hotels = Array.isArray(data.hotels) ? data.hotels.map(readHotel).filter(hotel => hotel != null) : []
   return { reply: data.reply, status, trip_spec: readTrip(data.trip_spec), hotels }
+}
+
+type Json = Record<string, unknown>
+
+function record(value: unknown): Json {
+  return value && typeof value === 'object' ? value as Json : {}
+}
+
+function numberOrNull(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function textOrNull(value: unknown) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+// Anyone can edit the map data, so a link could hold something like javascript:.
+function webLink(value: unknown) {
+  try {
+    const url = new URL(String(value))
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null
+  } catch {
+    return null
+  }
+}
+
+function readLeg(value: unknown): TravelLeg | null {
+  if (!value) return null
+  const leg = record(value)
+  return {
+    walk_distance_meters: numberOrNull(leg.walk_distance_meters),
+    walk_time_minutes: numberOrNull(leg.walk_time_minutes),
+    drive_distance_meters: numberOrNull(leg.drive_distance_meters),
+    drive_time_minutes: numberOrNull(leg.drive_time_minutes),
+  }
+}
+
+function readSlot(value: unknown): PlanSlot[] {
+  const slot = record(value)
+  const place = record(slot.place)
+  const name = textOrNull(place.name)
+  const time = (['morning', 'lunch', 'afternoon', 'dinner'] as const).find(item => item === slot.time_of_day)
+  if (!name || !time) return []
+  return [{
+    time_of_day: time,
+    place: {
+      id: String(place.id ?? name),
+      name,
+      type: (['restaurant', 'mall'] as const).find(item => item === place.type) ?? 'attraction',
+      address: textOrNull(place.address) ?? '',
+      opening_hours: textOrNull(place.opening_hours),
+      website: webLink(place.website),
+      cuisine: textOrNull(place.cuisine),
+      famous: place.famous === true,
+    },
+    travel_from_previous: readLeg(slot.travel_from_previous),
+  }]
+}
+
+export async function createPlan(body: PlanRequest): Promise<DailyPlan> {
+  const data = record(await request('/plan', planTimeout, body))
+  const hotelName = textOrNull(record(data.anchor_hotel).name)
+  if (!hotelName || !Array.isArray(data.days) || !data.days.length) {
+    throw new PlannerError('The planner returned an unexpected itinerary. Please try again.')
+  }
+  return {
+    status: data.status === 'partial' ? 'partial' : 'ready',
+    warnings: Array.isArray(data.warnings) ? data.warnings.filter(warning => typeof warning === 'string') : [],
+    anchor_hotel: { name: hotelName },
+    days: data.days.map((value, index) => {
+      const day = record(value)
+      return {
+        day: numberOrNull(day.day) ?? index + 1,
+        date: textOrNull(day.date),
+        slots: Array.isArray(day.slots) ? day.slots.flatMap(readSlot) : [],
+        return_to_hotel: readLeg(day.return_to_hotel),
+        total_walk_distance_meters: numberOrNull(day.total_walk_distance_meters),
+        total_walk_time_minutes: numberOrNull(day.total_walk_time_minutes),
+        total_drive_distance_meters: numberOrNull(day.total_drive_distance_meters),
+        total_drive_time_minutes: numberOrNull(day.total_drive_time_minutes),
+      }
+    }),
+  }
 }
 
 export async function checkHealth(): Promise<boolean> {
