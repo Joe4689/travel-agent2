@@ -1061,7 +1061,6 @@ httpx==0.29.0 \
     #   -r requirements.txt
     #   langchain-core
     #   langgraph-sdk
-    #   ollama
 httpx2==2.18.3 \
     --hash=sha256:8ea5f3a6ba1a0d6ad0f16d4de980a465e9bdeec9280d7c070489a83e08286c64 \
     --hash=sha256:be9122026a4477fca06babfa5f6f328e8c65049b40b3bd8544cf2b9cf7d3c1a0
@@ -1825,10 +1824,6 @@ numpy==2.5.5 \
     #   scikit-learn
     #   scipy
     #   skops
-ollama==0.6.5 \
-    --hash=sha256:0d1eb35e5ed7ab98c87a08b2f9012abb491ce96cedfcc06ee3985f384d5284cd \
-    --hash=sha256:0f728db8cfe36eb84e7b0cecdc320033dd6a9ccd4444fd0fdb82fd06c07fca8c
-    # via -r requirements.txt
 opening-hours-py==2.1.6 \
     --hash=sha256:0fb20a5011ceedc5cc81b516caeb5583df281a237a7a0b097b4c7e88800586f8 \
     --hash=sha256:20c85f8b74a208fe98a9d5ea5b1267d24078070505a6d339c8f4cd566420eeaa \
@@ -2337,7 +2332,6 @@ pydantic==2.14.4 \
     #   langsmith
     #   mlflow-skinny
     #   mlflow-tracing
-    #   ollama
     #   pydantic-settings
 pydantic-core==2.50.5 \
     --hash=sha256:004c784d4642bd1112a9fa9a022543aa17793fd32004f7e903ee97df2086bad4 \
@@ -2514,6 +2508,7 @@ python-dotenv==1.2.5 \
     --hash=sha256:073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300 \
     --hash=sha256:1167a9181eac99aaee333b23145ef2c9c4f616bb079738aa7f4ccd2bbcaac245
     # via
+    #   -r requirements.txt
     #   mlflow-skinny
     #   pydantic-settings
     #   uvicorn

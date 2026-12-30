@@ -1,5 +1,6 @@
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -15,6 +16,7 @@ from agents.grounding import (
     interest_mentioned,
     is_grounded,
     question_mentioned,
+    simple_rooms,
 )
 
 from schemas.trip import (
@@ -22,12 +24,16 @@ from schemas.trip import (
     RoomRequest,
     TripSpec,
     expand_rooms,
+    field_label as _label,
     normalize_currency,
 )
 
 logger = logging.getLogger(__name__)
 
 MAX_DAYS_AHEAD = 365
+
+# far more than any hotel search can place, and few enough to handle quickly
+MAX_PEOPLE = 50
 
 REASONS = {
     "num_days": "Trips can be from 1 to 60 days.",
@@ -63,6 +69,8 @@ REASONS = {
     ),
 }
 
+TOO_MANY_PEOPLE = f"I can plan for groups of up to {MAX_PEOPLE} people."
+
 CHILD_AGES_NEEDED = (
     "Please tell me who is in each room: "
     "how many adults, and the age of each child."
@@ -76,10 +84,6 @@ class MergeResult:
     conflicts: list[str] = field(default_factory=list)
     side_question: str | None = None
     dropped: list[str] = field(default_factory=list)
-
-
-def _label(name: str) -> str:
-    return name.replace("_", " ")
 
 
 def _reason(name: str, error: ValidationError) -> str:
@@ -203,13 +207,25 @@ def _check_accommodation_scope(
         updates.pop("budget_scope", None)
 
 
+def _too_many_people(name: str, value) -> bool:
+    if name == "party_size":
+        return value > MAX_PEOPLE
+
+    return name == "rooms" and sum(
+        room["count"] * (room["adults"] + len(room["children_ages"])) for room in value
+    ) > MAX_PEOPLE
+
+
 def merge(
     spec: TripSpec,
     extraction: Extraction,
     message: str,
     today: date,
-    pending: str | None = None
+    pending: str | None = None,
+    asked: Sequence[str] = (),
+    children: bool = False
 ) -> MergeResult:
+    """`asked` is what our last message asked for; `children` is whether any were ever mentioned."""
 
     result = MergeResult(spec=spec)
 
@@ -268,12 +284,21 @@ def merge(
                 f"you said {' and '.join(options)}."
             )
 
+    # "1500 or 2000 EUR" leaves the amount open, not the currency
+    if (
+        any(c.startswith("For budget amount") for c in result.conflicts)
+        and not currency_conflict
+        and len(msg.mentioned_currencies()) == 1
+    ):
+        updates["budget_currency"] = next(iter(msg.mentioned_currencies()))
+
     region_kept = (
         "region" in updates
         and is_grounded(
             "region",
             updates["region"],
-            msg
+            msg,
+            asked=asked
         )
     )
 
@@ -286,7 +311,8 @@ def merge(
             updates[name],
             msg,
             region_kept=region_kept,
-            pending=pending
+            pending=pending,
+            asked=asked
         ):
             result.dropped.append(
                 f"{name}={updates.pop(name)!r}"
@@ -326,6 +352,10 @@ def merge(
     new = spec.model_copy(deep=True)
 
     for name, value in updates.items():
+        if _too_many_people(name, value):
+            result.rejected["party_size"] = TOO_MANY_PEOPLE
+            continue
+
         try:
             if name == "rooms":
                 # a new room plan replaces the old one as a whole
@@ -342,6 +372,17 @@ def merge(
 
         if name in new.from_memory:
             new.from_memory.remove(name)
+
+    # a new country without a city leaves the old city behind: Rome isn't in Spain
+    if spec.country and new.country != spec.country and "region" not in updates:
+        new.region = None
+
+    # "one room" is enough for a group of adults; children's ages are never guessed
+    if "rooms" not in updates and "rooms" not in result.rejected and not children:
+        plan = simple_rooms(msg, new.party_size)
+
+        if plan:
+            new.rooms = expand_rooms([RoomRequest(**r) for r in plan])
 
     # Both budgets share one currency. Clear amounts that were not
     # explicitly supplied and accepted in the new currency.
@@ -406,9 +447,10 @@ def merge(
         )
 
     if result.dropped:
+        # names only: the values are personal
         logger.info(
             "dropped values the user did not say: %s",
-            ", ".join(result.dropped)
+            ", ".join(item.split("=")[0] for item in result.dropped)
         )
 
     result.spec = new

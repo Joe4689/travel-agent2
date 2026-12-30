@@ -1,7 +1,7 @@
-import { useState } from 'react'
-import type { DailyPlan, Hotel, TripSpec } from './api'
+import type { Booking, DailyPlan, Hotel, TripSpec } from './api'
+import { isActive } from './booking'
 import { dateRange, destination, Empty, Heading, Icon, money, plural, TripBanner } from './design'
-import type { Status } from './planning'
+import { HotelNeeds, missingHotelDetails, unsentNote, type Status } from './planning'
 
 function stayLength(trip: TripSpec | null) {
   return trip?.num_days && trip.num_days > 1 ? plural(trip.num_days - 1, 'night') : ''
@@ -22,8 +22,9 @@ function Reason({ hotel }: { hotel: Hotel }) {
 
 function StarRow({ hotel }: { hotel: Hotel }) {
   if (hotel.stars == null || hotel.stars < 1) return <p className="eyebrow">Star rating unavailable</p>
-  return <p className="star-row" aria-label={plural(hotel.stars, 'star') + ' hotel'}>
-    {Array.from({ length: Math.min(hotel.stars, 5) }, (_, index) => <Icon key={index} name="star" />)}
+  return <p className="star-row"><span className="sr-only">{plural(hotel.stars, 'star')} hotel</span>
+    {Array.from({ length: Math.min(Math.floor(hotel.stars), 5) }, (_, index) => <Icon key={index} name="star" />)}
+    {hotel.stars < 5 && hotel.stars % 1 >= 0.5 && <Icon name="star_half" />}
   </p>
 }
 
@@ -34,47 +35,78 @@ function nightlyRate(trip: TripSpec | null, hotel: Hotel) {
   return nights && Number.isFinite(total) ? Math.round(total / nights * 100) / 100 : null
 }
 
-export function Hotels({ trip, hotels, status, reply, compared, selected, onCompare, onSelect, onPreferences }: {
+export const noFilters = { name: '', stars: '', score: '', price: '', sort: 'recommended' }
+export type HotelFilters = typeof noFilters
+
+const sorts: Record<string, { label: string; order?: (a: Hotel, b: Hotel) => number }> = {
+  recommended: { label: '' },
+  price: { label: 'lowest stay total first', order: (a, b) => Number(a.stay_total) - Number(b.stay_total) },
+  score: { label: 'highest guest score first', order: (a, b) => Number(b.guest_score ?? -1) - Number(a.guest_score ?? -1) },
+  stars: { label: 'most stars first', order: (a, b) => (b.stars ?? -1) - (a.stars ?? -1) },
+}
+
+export function Hotels({ trip, hotels, status, reply, compared, selected, filters, searching = false, error = '',
+  canReview = false, unsent = false, onFilters, onCompare, onClearCompared, onSelect, onPreferences, onAddDetails, onSearchAgain }: {
   trip: TripSpec | null; hotels: Hotel[]; status: Status; reply?: string; compared: Hotel[]; selected?: Hotel;
-  onCompare: (hotel: Hotel) => void; onSelect: (hotel: Hotel) => void; onPreferences: () => void
+  filters: HotelFilters; searching?: boolean; error?: string; canReview?: boolean; unsent?: boolean; onFilters: (filters: HotelFilters) => void
+  onCompare: (hotel: Hotel) => void; onClearCompared: () => void; onSelect: (hotel: Hotel) => void
+  onPreferences: () => void; onAddDetails: (field: string) => void; onSearchAgain: () => void
 }) {
-  const [stars, setStars] = useState('')
-  const [score, setScore] = useState('')
-  const [price, setPrice] = useState('')
-  const [sort, setSort] = useState('recommended')
-  const results = hotels.filter(hotel => (!stars || hotel.stars === Number(stars)) &&
+  const incomplete = missingHotelDetails(trip).length > 0
+  const { name, stars, score, price, sort } = filters
+  const set = (changes: Partial<HotelFilters>) => onFilters({ ...filters, ...changes })
+  const filtered = !!(name.trim() || stars || score || price)
+  const clear = () => onFilters({ ...noFilters, sort })
+  const { label: sortLabel, order } = sorts[sort] ?? sorts.recommended
+  const results = hotels.filter(hotel => (hotel.name + ' ' + (hotel.address ?? '')).toLowerCase().includes(name.trim().toLowerCase()) &&
+    (!stars || hotel.stars === Number(stars)) &&
     (!score || (hotel.guest_score != null && Number(hotel.guest_score) >= Number(score))) &&
     (!price || Number(hotel.stay_total) <= Number(price)))
   // The backend only sends reasons when the AI ranked the offers; otherwise they come by guest score.
   const personalized = hotels.some(hotel => hotel.recommendation_reason)
-  if (sort === 'price') results.sort((a, b) => Number(a.stay_total) - Number(b.stay_total))
+  if (order) results.sort(order)
 
   return <div className="stack">
     <Heading eyebrow={['Tailored accommodations', dateRange(trip)].filter(Boolean).join(' · ')}
-      title={destination(trip) ? 'Curated stays for ' + destination(trip) : 'Discover your stay'}
-      action={compared.length >= 2 && <a className="button primary" href="#compare"><Icon name="compare_arrows" />Compare selected ({compared.length})</a>}>
+      title={destination(trip) ? 'Curated stays for ' + destination(trip) : 'Discover your stay'}>
       {tripFacts(trip) || 'Review accommodation options for your confirmed trip.'}
     </Heading>
-    {hotels.length === 0 ? <Empty icon="villa" title={status === 'confirmed' ? 'Accommodation for your journey' : 'Confirm your trip to continue'}>
-      <p>{status === 'confirmed' ? reply : 'Return to your planner to complete and confirm your trip details.'}</p>
-      {status === 'confirmed' ? <button className="button primary" onClick={onPreferences}>Set accommodation preferences</button> : <a href="#planner" className="button primary">Return to planner</a>}
-      <p className="muted">Hotel search needs a city, your nationality, who sleeps in each room, an accommodation budget and a trip of at least two days.</p>
+    {hotels.length === 0 && searching ? <Empty icon="travel_explore" title="Working on your trip">
+      <p className="thinking" role="status"><span className="dots" aria-hidden="true"><i /><i /><i /></span>Waiting for your concierge…</p>
+      <p className="muted">A hotel search can take up to a minute.</p>
+    </Empty> : hotels.length === 0 ? <Empty icon="villa" title={status === 'confirmed' ? 'Accommodation for your journey' : 'Confirm your trip to continue'}>
+      {status === 'confirmed' && error && <p className="error" role="alert">{error}</p>}
+      {status !== 'confirmed' ? <p>{canReview ? 'Your trip details are ready. Confirm them to search for hotels.' : 'Return to your planner to complete and confirm your trip details.'}</p> :
+        incomplete ? <p>Your trip is confirmed. The hotel search only needs these details:</p> : !error && <p>{reply}</p>}
+      {/* only what this trip lacks, never what the traveler already gave */}
+      {status === 'confirmed' && incomplete && <div className="still-needed"><HotelNeeds trip={trip} onAdd={onAddDetails} /></div>}
+      {unsent && <p>{unsentNote}</p>}
+      {status === 'confirmed' ? <div className="controls">
+        {!incomplete && <button className="button primary" onClick={onSearchAgain}>Search again</button>}
+        <button className={'button ' + (incomplete ? 'primary' : 'outline')} onClick={onPreferences}>{incomplete ? 'Add hotel details' : 'Set accommodation preferences'}</button>
+      </div> : <a href={canReview ? '#confirmation' : '#planner'} className="button primary">{canReview ? 'Review and confirm' : 'Return to planner'}</a>}
     </Empty> : <>
+      {searching && <p className="thinking" role="status"><span className="dots" aria-hidden="true"><i /><i /><i /></span>Updating your trip. These stays may change.</p>}
       <section className="card filters" aria-label="Filter hotel results">
-        <label>Maximum stay total{trip?.budget_currency && ' (' + trip.budget_currency + ')'}
-          <input type="number" min="0" step="0.01" placeholder="Any price" value={price} onChange={event => setPrice(event.target.value)} />
+        <label>Hotel name or address
+          <input type="search" placeholder="Any hotel" value={name} onChange={event => set({ name: event.target.value })} />
         </label>
-        <label>Hotel stars<select value={stars} onChange={event => setStars(event.target.value)}><option value="">All ratings</option>
+        <label>Maximum stay total{trip?.budget_currency && ' (' + trip.budget_currency + ')'}
+          <input type="number" min="0" step="0.01" placeholder="Any price" value={price} onChange={event => set({ price: event.target.value })} />
+        </label>
+        <label>Hotel stars<select value={stars} onChange={event => set({ stars: event.target.value })}><option value="">All ratings</option>
           {[...new Set(hotels.map(hotel => hotel.stars))].filter(value => value != null).sort((a, b) => b - a).map(value => <option key={value} value={value}>{plural(value, 'star')}</option>)}
         </select></label>
-        <label>Guest score<select value={score} onChange={event => setScore(event.target.value)}><option value="">All scores</option>
+        <label>Guest score<select value={score} onChange={event => set({ score: event.target.value })}><option value="">All scores</option>
           {[7, 8, 9].map(value => <option key={value} value={value}>{value}+</option>)}
         </select></label>
-        <label>Sort by<select value={sort} onChange={event => setSort(event.target.value)}><option value="recommended">Recommendation order</option><option value="price">Lowest stay total</option></select></label>
+        <label>Sort by<select value={sort} onChange={event => set({ sort: event.target.value })}><option value="recommended">Recommendation order</option>
+          <option value="price">Lowest stay total</option><option value="score">Highest guest score</option><option value="stars">Most stars</option></select></label>
+        {filtered && results.length > 0 && <button className="button outline" onClick={clear}>Clear filters</button>}
         <button className="button outline" onClick={onPreferences}>Edit search preferences</button>
       </section>
-      <p role="status" className="muted">Showing {results.length} of {hotels.length} live {hotels.length === 1 ? 'offer' : 'offers'}, {sort === 'price' ? 'lowest stay total first' : personalized ? 'recommended by AI for your interests' : 'ranked by guest score'}. Select up to three to compare. Prices are full-stay totals for all your rooms.</p>
-      {results.length === 0 && <Empty icon="search" title="No stays match these filters"><button className="button outline" onClick={() => { setStars(''); setScore(''); setPrice('') }}>Clear filters</button></Empty>}
+      <p role="status" className="muted">Showing {results.length} of {hotels.length} {hotels.length === 1 ? 'offer' : 'offers'}, {sortLabel ? sortLabel : personalized ? 'recommended by AI for your interests' : 'ranked by guest score'}. Select up to three to compare. Prices are full-stay totals for all your rooms.</p>
+      {results.length === 0 && <Empty icon="search" title="No stays match these filters"><button className="button outline" onClick={clear}>Clear filters</button></Empty>}
       <div className="hotel-grid">{results.map(hotel => {
         const checked = compared.some(item => item.hotel_id === hotel.hotel_id)
         const rank = hotels.indexOf(hotel) + 1
@@ -104,12 +136,17 @@ export function Hotels({ trip, hotels, status, reply, compared, selected, onComp
           </div>
         </article>
       })}</div>
+      {compared.length > 0 && <section className="card compare-bar" aria-label="Stays to compare">
+        <p><strong>{compared.length} of 3 to compare</strong><span className="names">{compared.map(hotel => hotel.name).join(' · ')}</span></p>
+        <div className="controls"><button className="text-link" onClick={onClearCompared}>Clear</button>
+          {compared.length >= 2 ? <a className="button primary" href="#compare"><Icon name="compare_arrows" />Compare selected ({compared.length})</a> : <span className="muted">Choose one more</span>}</div>
+      </section>}
     </>}
   </div>
 }
 
-export function Comparison({ hotels, trip, selected, onSelect }: {
-  hotels: Hotel[]; trip: TripSpec | null; selected?: Hotel; onSelect: (hotel: Hotel) => void
+export function Comparison({ hotels, trip, selected, onSelect, onRemove }: {
+  hotels: Hotel[]; trip: TripSpec | null; selected?: Hotel; onSelect: (hotel: Hotel) => void; onRemove: (hotel: Hotel) => void
 }) {
   const rows = [
     ['Total stay price', (hotel: Hotel) => money(hotel.stay_total, hotel.currency)],
@@ -126,12 +163,13 @@ export function Comparison({ hotels, trip, selected, onSelect }: {
     <a className="text-link back" href="#hotels">Back to all stays</a>
     <Heading title="Compare selected stays">{[stayLength(trip), tripFacts(trip)].filter(Boolean).join(' · ')}</Heading>
     {hotels.length < 2 ? <Empty icon="compare_arrows" title="Choose at least two stays"><a className="button primary" href="#hotels">Browse stays</a></Empty> :
-      <div className="card comparison-scroll" tabIndex={0} aria-label="Scrollable hotel comparison">
+      <div className="card comparison-scroll" role="region" tabIndex={0} aria-label="Scrollable hotel comparison">
         <table className="comparison">
           <thead><tr><th scope="col"><h2>Property overview</h2></th>{hotels.map(hotel => <th scope="col" key={hotel.hotel_id}>
             <h2>{hotel.name}</h2><button className="button outline" disabled={hotel.hotel_id === selected?.hotel_id} onClick={() => onSelect(hotel)}>
               {hotel.hotel_id === selected?.hotel_id ? 'Selected stay' : 'Select stay'}
             </button>
+            <button className="text-link" aria-label={'Remove ' + hotel.name + ' from the comparison'} onClick={() => onRemove(hotel)}>Remove</button>
           </th>)}</tr></thead>
           <tbody>{rows.map(([label, getValue]) => <tr key={label}><th scope="row">{label}</th>{hotels.map(hotel => <td key={hotel.hotel_id}>{getValue(hotel)}</td>)}</tr>)}</tbody>
         </table>
@@ -148,12 +186,17 @@ function budgetNumbers(trip: TripSpec | null, hotel?: Hotel) {
   return { cap, stay, balance }
 }
 
-export function Overview({ trip, status, selected, plan }: { trip: TripSpec | null; status: Status; selected?: Hotel; plan?: DailyPlan }) {
+const bookingLabels = { confirmed: 'Test booking confirmed', pending: 'Waiting for the hotel provider', cancelled: 'Test booking cancelled', failed: 'Booking not completed' }
+
+export function Overview({ trip, status, selected, plan, booking }: {
+  trip: TripSpec | null; status: Status; selected?: Hotel; plan?: DailyPlan; booking?: Booking
+}) {
   const { cap, balance } = budgetNumbers(trip, selected)
   const milestones = [
     ['Trip brief', trip ? 'Details started' : 'Awaiting your first note', !!trip],
     ['Details confirmed', status === 'confirmed' ? 'Confirmed by the concierge' : 'Awaiting confirmation', status === 'confirmed'],
     ['Hotel selected', selected?.name ?? 'No stay selected', !!selected],
+    ['Hotel booking', booking ? bookingLabels[booking.status] : 'Not booked yet', booking?.status === 'confirmed'],
     ['Daily itinerary', plan ? plural(plan.days.length, 'day') + ' planned' : 'Not created yet', !!plan],
   ] as const
   return <div className="stack">
@@ -171,7 +214,11 @@ export function Overview({ trip, status, selected, plan }: { trip: TripSpec | nu
       <article className="card card-body stack">
         <p className="eyebrow">Selected accommodation</p><h2>{selected?.name ?? 'No stay selected'}</h2>
         {selected && <><p><Stars hotel={selected} />{selected.guest_score && ' · Guest score ' + selected.guest_score + ' / 10'}</p><p>{money(selected.stay_total, selected.currency)}{stayLength(trip) && ' · ' + stayLength(trip)}</p></>}
-        <a className="button outline" href="#hotels">{selected ? 'Change stay' : 'Browse stays'}</a>
+        <div className="controls">
+          {selected && <a className="button primary" href="#booking">{isActive(booking) ? 'View booking' : 'Book this stay'}</a>}
+          <a className="button outline" href="#hotels">{selected ? 'Change stay' : 'Browse stays'}</a>
+          {selected && <a className="button outline" href="#itinerary">{plan ? 'View itinerary' : 'Plan your days'}</a>}
+        </div>
       </article>
       <article className="card card-body stack budget-tint">
         <p className="eyebrow">Budget summary</p><h2>{cap == null ? 'Budget pending' : money(cap, trip?.budget_currency ?? null)}</h2>

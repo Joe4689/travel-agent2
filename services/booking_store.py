@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -39,15 +40,23 @@ def _saved(row) -> SavedBooking:
 
 
 class BookingStore:
-    """Quotes and bookings per browser. Guest names and emails are never saved here."""
+    """Quotes and bookings per account; `owner` is the user_id. Guest names and emails are never saved here."""
 
     def __init__(self, conn: aiosqlite.Connection, clock: Callable[[], float] = time.time) -> None:
         self._conn = conn
         self.clock = clock
+        self._lock = asyncio.Lock()
 
     async def _write(self, sql: str, values: tuple) -> int:
-        cursor = await self._conn.execute(sql, values)
-        await self._conn.commit()
+        # one at a time, so that a rollback only undoes its own write
+        async with self._lock:
+            try:
+                cursor = await self._conn.execute(sql, values)
+                await self._conn.commit()
+            except BaseException:
+                # after "database is locked", an open transaction would make every later write fail
+                await self._conn.rollback()
+                raise
         return cursor.rowcount
 
     async def add_quote(self, quote_id: str, owner: str, prebook_id: str, stay: Stay) -> None:

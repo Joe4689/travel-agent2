@@ -1,4 +1,4 @@
-import type { Hotel, TripSpec } from './api'
+import type { Hotel, TripSpec, User } from './api'
 
 export const emptyTrip: TripSpec = {
   country: null, region: null, guest_nationality: null, start_date: null, num_days: null, budget_amount: null,
@@ -16,3 +16,5 @@ export const hotel: Hotel = {
   hotel_id: 'h1', name: 'Alpha', stars: 4, guest_score: '8.7', stay_total: '600.00', currency: 'GBP', address: 'Via Test 1',
   latitude: 41.9, longitude: 12.5, offer_id: 'offer-1', recommendation_reason: 'Colosseum (museum) — 0.4 km',
 }
+
+export const user: User = { user_id: 'u1', full_name: 'Maya Test', email: 'maya@example.com' }

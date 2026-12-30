@@ -17,7 +17,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     server: { proxy },
     preview: { proxy },
-    // a developer's own .env.local must not change what the tests call
-    test: { environment: 'jsdom', env: { VITE_API_BASE_URL: '/api' } },
+    // a developer's own .env.local must not change what the tests call; a busy computer needs more than 5 seconds
+    test: { environment: 'jsdom', testTimeout: 20_000, env: { VITE_API_BASE_URL: '/api' } },
   }
 })

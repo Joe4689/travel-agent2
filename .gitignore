@@ -23,14 +23,18 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 .pyright/
+coverage/
+*.log
 
 # MLflow artifacts
 mlruns/
 mlartifacts/
-mlflow.db
 
-# Saved chats
-chats.db*
+# Local databases: accounts, chats, bookings and MLflow runs
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
 
 # IDE and OS
 .vscode/

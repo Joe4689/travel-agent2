@@ -217,6 +217,27 @@ REQUIRED_FIELDS: tuple[str, ...] = (
 )
 
 
+# What a hotel search needs on top of those, in the order the bot asks for them
+HOTEL_FIELDS: tuple[str, ...] = (
+    "region",
+    "accommodation_budget_amount",
+    "rooms",
+    "guest_nationality",
+)
+
+
+FIELD_LABELS = {
+    "region": "city",
+    "num_days": "trip length",
+    "party_size": "number of travellers",
+    "accommodation_budget_amount": "accommodation budget",
+}
+
+
+def field_label(name: str) -> str:
+    return FIELD_LABELS.get(name, name.replace("_", " "))
+
+
 # Children are 0 to 17
 MAX_CHILD_AGE = 17
 
@@ -398,6 +419,17 @@ class TripSpec(BaseModel):
         return [
             name
             for name in REQUIRED_FIELDS
+            if getattr(self, name) is None
+        ]
+
+    def missing_for_hotels(self) -> list[str]:
+        """What the hotel search still needs; a one-day trip has no night to book."""
+        if self.num_days == 1:
+            return []
+
+        return [
+            name
+            for name in HOTEL_FIELDS
             if getattr(self, name) is None
         ]
 

@@ -119,6 +119,20 @@ class Settings(BaseSettings):
         validation_alias="BOOKING_LIMIT_PER_MINUTE"
     )
 
+    # sign-ups and logins together, which also slows down guessing passwords
+    auth_limit_per_minute: int = Field(
+        default=10,
+        gt=0,
+        validation_alias="AUTH_LIMIT_PER_MINUTE"
+    )
+
+    # after this long, travellers log in again
+    login_days: int = Field(
+        default=30,
+        gt=0,
+        validation_alias="LOGIN_DAYS"
+    )
+
     cookie_secure: bool = Field(
         default=False,
         validation_alias="COOKIE_SECURE"

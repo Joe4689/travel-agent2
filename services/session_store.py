@@ -43,17 +43,35 @@ class SessionStore:
         self._last_used: dict[str, float] = {}  # only without a database
         self._next_purge = 0.0
 
-    async def touch(self, thread_id: str) -> None:
+    async def _write(self, sql: str, values: tuple) -> None:
+        # the saver uses the same connection, and holds this lock while it writes
+        async with self.saver.lock:
+            try:
+                await self._conn.execute(sql, values)
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+
+    async def recover(self) -> None:
+        """End a write of the saver that failed half-way, such as after "database is locked".
+
+        While its transaction stays open, every later write on this connection fails too.
+        """
+        if self._conn is not None:
+            async with self.saver.lock:
+                await self._conn.rollback()
+
+    async def touch(self, thread_id: str, user_id: str | None = None) -> None:
         now = self._clock()
         if self._conn is None:
             self._last_used[thread_id] = now
         else:
-            await self._conn.execute(
-                "INSERT INTO chat_sessions (thread_id, last_used) VALUES (?, ?) "
+            await self._write(
+                "INSERT INTO chat_sessions (thread_id, last_used, user_id) VALUES (?, ?, ?) "
                 "ON CONFLICT (thread_id) DO UPDATE SET last_used = excluded.last_used",
-                (thread_id, now),
+                (thread_id, now, user_id),
             )
-            await self._conn.commit()
         if now >= self._next_purge:
             self._next_purge = now + PURGE_EVERY
             await self.purge()
@@ -73,13 +91,24 @@ class SessionStore:
             if self._conn is None:
                 del self._last_used[thread_id]
             else:
-                await self._conn.execute(
-                    "DELETE FROM chat_sessions WHERE thread_id = ?", (thread_id,)
-                )
-                await self._conn.commit()
+                await self._write("DELETE FROM chat_sessions WHERE thread_id = ?", (thread_id,))
         if old:
             logger.info("deleted %d chats that were no longer used", len(old))
         return len(old)
+
+
+async def _add_user_id(conn: aiosqlite.Connection) -> None:
+    """Databases from before there were accounts miss the column; their chats have no user."""
+    async with conn.execute("PRAGMA table_info(chat_sessions)") as rows:
+        columns = [row[1] async for row in rows]
+    if "user_id" not in columns:
+        try:
+            await conn.execute("ALTER TABLE chat_sessions ADD COLUMN user_id TEXT")
+        except aiosqlite.OperationalError as exc:
+            # another server process was faster
+            if "duplicate column" not in str(exc):
+                raise
+    await conn.execute("CREATE INDEX IF NOT EXISTS chat_sessions_user ON chat_sessions (user_id)")
 
 
 async def _create_tables(saver: AsyncSqliteSaver, conn: aiosqlite.Connection) -> None:
@@ -90,8 +119,9 @@ async def _create_tables(saver: AsyncSqliteSaver, conn: aiosqlite.Connection) ->
             await saver.setup()
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS chat_sessions "
-                "(thread_id TEXT PRIMARY KEY, last_used REAL NOT NULL)"
+                "(thread_id TEXT PRIMARY KEY, last_used REAL NOT NULL, user_id TEXT)"
             )
+            await _add_user_id(conn)
             await conn.commit()
             return
         except aiosqlite.OperationalError as exc:

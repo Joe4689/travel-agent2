@@ -48,3 +48,12 @@ CHAT = {
         "side_question": "Is Rome nice in winter?",
     },
 }
+
+
+def sign_up(client, email="maya@example.com", password="blue-ferry-42", full_name="Maya Test", **options):
+    """A new account; `client` is logged in from now on. Returns the user."""
+    response = client.post(
+        "/auth/signup", json={"full_name": full_name, "email": email, "password": password}, **options
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["user"]

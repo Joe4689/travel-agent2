@@ -1,22 +1,16 @@
-# Adding booking to the frontend
+# How the website books hotels
 
-The backend is ready; these are the screens and calls the website needs. Everything runs in
-LiteAPI's test mode, so say clearly on the page that it is a test booking and no card is needed.
+The contract between the booking pages (`frontend/src/booking.tsx`) and the backend. Everything runs
+in LiteAPI's test mode, and the pages say so: it is a test booking and no card is needed.
 
-All calls go through the same `/api` base as the chat, from the same browser. Bookings are tied
-to the `travel_client` cookie, so don't send requests with `credentials: 'omit'`. Amounts arrive
+All calls go through the same `/api` base as the chat, and need a login. The login is the
+`travel_login` cookie, so don't send requests with `credentials: 'omit'`. Amounts arrive
 as strings, like `stay_total`.
 
 ## 1. A "Book" button on the selected hotel
 
-`POST /chat` now returns `offer_id` for each hotel. `readHotel` in `src/api.ts` drops fields it
-doesn't know, so add it there and to `Hotel`:
-
-```ts
-offer_id: string | null
-```
-
-Hide the button when it is `null`.
+`POST /chat` returns an `offer_id` for each hotel. When it is `null`, the hotel can't be booked, and
+the page says so instead of showing the button.
 
 ## 2. Check the price
 
@@ -91,10 +85,10 @@ interface Booking extends Stay {
 
 - `confirmed`: show the booking number (`provider_booking_id`) and the hotel's code.
 - `pending` (HTTP 202): the hotel provider hasn't answered clearly. Ask the traveller not to book
-  again, and call `GET /bookings/{booking_id}` every 15 seconds or so.
+  again. "Check status" calls `GET /bookings/{booking_id}`.
 - `failed`: nothing was booked. Offer a new search.
 
-`GET /bookings` lists this browser's bookings, for a "My bookings" page.
+`GET /bookings` lists the traveller's bookings, for a "My bookings" page.
 
 ## 5. Cancel
 
@@ -108,7 +102,7 @@ invalid (also 422), where it is a list.
 
 | Status | Meaning | What to do |
 |---|---|---|
-| 404 | Not this browser's booking | Go back to the hotels |
+| 404 | Not this traveller's booking | Go back to the hotels |
 | 409 | The accepted total is wrong, or it can't be cancelled now | Show `detail` |
 | 410 | The offer is gone | Send "yes" in the chat to search again |
 | 422 | Guest details are missing or refused | Let the traveller correct them |

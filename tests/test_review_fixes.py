@@ -19,7 +19,7 @@ from agents.merge import merge
 from core.cache import TTLCache
 from core.config import Settings, get_settings
 from core.logging import RedactingFormatter, configure_logging
-from core.security import CLIENT_COOKIE, RateLimiter, RateLimitError
+from core.security import RateLimiter, RateLimitError
 from main import create_app
 from schemas.plan import ActivityPreferencesPlaceholder, PlanPlace
 from schemas.trip import Extraction, TripSpec
@@ -35,7 +35,7 @@ from services.place_recommendations import (
 )
 from services.session_store import SessionStore, open_sqlite_store, sqlite_path
 from tests.conftest import TODAY
-from tests.fakes import CHAT, FakeLLM, trip
+from tests.fakes import CHAT, FakeLLM, sign_up, trip
 from tests.test_hotel_offers import (  # noqa: F401 - liteapi and ny_chat are fixtures
     DOUBLE,
     NY_UPDATES,
@@ -155,7 +155,7 @@ def budget_chat(client, fake_llm):
     fake_llm.answers[message] = trip(**updates)
     send(client, message)
     body = send(client, "yes")
-    assert body["reply"] == "Trip confirmed. How much can you spend on accommodation?"
+    assert "your accommodation budget for the whole stay" in body["reply"]
     return client
 
 
@@ -181,7 +181,7 @@ def test_the_model_is_told_which_question_was_asked(budget_chat, fake_llm):
     fake_llm.answers["800"] = trip(budget_amount=800)
     send(budget_chat, "800")
     system = fake_llm.calls[-1][0]["content"]
-    assert "How much can you spend on accommodation?" in system
+    assert "I still need to know your accommodation budget" in system
     assert "searching for hotels now" not in system
 
 
@@ -260,6 +260,7 @@ def test_access_key_is_required_when_set(chat_service):
     app = create_app(chat_service, settings=Settings(API_ACCESS_KEY="right"))
     body = {"session_id": "session_12345", "message": "hi"}
     with TestClient(app) as client:
+        sign_up(client, headers={"X-API-Key": "right"})
         assert client.post("/chat", json=body).status_code == 401
         assert client.post("/chat", json=body, headers={"X-API-Key": "wrong"}).status_code == 401
         assert client.post("/chat", json=body, headers={"X-API-Key": "right"}).status_code == 200
@@ -271,11 +272,35 @@ def test_chat_is_rate_limited(chat_service):
     app = create_app(chat_service, settings=Settings(CHAT_LIMIT_PER_MINUTE=2))
     body = {"session_id": "session_12345", "message": "hi"}
     with TestClient(app) as client:
+        sign_up(client)
         assert [client.post("/chat", json=body).status_code for _ in range(3)] == [200, 200, 429]
-        client.cookies.clear()  # a new cookie does not reset the limit
+        sign_up(client, "another@example.com")  # another account does not reset the limit
         response = client.post("/chat", json=body)
     assert response.status_code == 429
     assert int(response.headers["Retry-After"]) > 0
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("/chat", '{"session_id": "session_1", "message": "\\ud800"}'),
+    ("/chat", '{"session_id": "session_1", "message": "hi", "\\ud800": 1}'),
+    ("/plan", '{"city": "Rome", "country": "Italy", "num_days": 1e999, "latitude": NaN}'),
+    ("/bookings", '{"accepted_total": NaN}'),
+])
+def test_values_that_json_cannot_repeat_are_a_normal_error(client, path, body):
+    response = client.post(path, content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert all(set(error) == {"type", "loc", "msg"} for error in response.json()["detail"])
+
+
+def test_refused_plans_do_not_use_up_the_limit(chat_service):
+    settings = Settings(PLAN_LIMIT_PER_DAY=1)
+    body = {"city": "Rome", "country": "Italy", "num_days": 2, "latitude": 41.9, "longitude": 12.5}
+    with TestClient(create_app(chat_service, settings=settings)) as client:
+        assert [client.post("/plan", json=body).status_code for _ in range(2)] == [401, 401]
+        sign_up(client)
+        assert [client.post("/plan", json={}).status_code for _ in range(2)] == [422, 422]
+        assert client.post("/plan", json=body).status_code == 503  # there is no Geoapify key here
+        assert client.post("/plan", json=body).status_code == 429
 
 
 def test_limits_recover_and_are_per_client():
@@ -295,12 +320,13 @@ def test_limits_recover_and_are_per_client():
 
 def test_a_session_id_alone_does_not_open_the_chat(chat_service):
     app = create_app(chat_service)
-    with TestClient(app) as mine, TestClient(app) as other:
+    with TestClient(app) as mine:
+        other, nobody = TestClient(app), TestClient(app, cookies={"travel_login": "forged"})
+        sign_up(mine)
+        sign_up(other, "other@example.com")
         send(mine, "7 days in Italy, 1500 euros, 4 stars")
-        assert "httponly" in mine.post(
-            "/chat", json={"session_id": "session_other", "message": "hi"},
-            headers={"Cookie": f"{CLIENT_COOKIE}=forged"},
-        ).headers["set-cookie"].lower()
+        body = {"session_id": "session_12345", "message": "hi"}
+        assert nobody.post("/chat", json=body).status_code == 401
         assert send(other, "hi")["trip_spec"]["country"] is None
 
 
@@ -334,6 +360,21 @@ def test_best_rated_hotels_are_looked_up_first(liteapi, monkeypatch):
     assert [h["name"] for h in search().hotels] == ["Best"]
 
 
+def test_hotels_that_the_rates_describe_need_no_request_of_their_own(liteapi):
+    rates = hotel_list("full", "part")
+    rates["hotels"] = [
+        {"id": "full", "name": "Full", "address": "Via Roma 1", "stars": 4, "rating": 9.1, "latitude": 41.9, "longitude": 12.5},
+        {"id": "part", "name": "Part", "address": "Via Roma 2", "stars": 0, "rating": 8, "latitude": 41.9, "longitude": 12.5},
+    ]
+    fake = liteapi(rates, {"part": details("Part", stars=3)})
+    full, part = search().hotels
+    assert (full["name"], full["address"], full["stars"], full["guest_score"]) == ("Full", "Via Roma 1", 4, Decimal("9.1"))
+    assert (full["latitude"], full["longitude"], full["offer_id"]) == (41.9, 12.5, "offer")
+    # without stars in the list, the star filter still needs the real rating
+    assert part["stars"] == 3
+    assert [path for path, _ in fake.calls if path.startswith("/data/hotel?")] == ["/data/hotel?hotelId=part"]
+
+
 # --- 9. Saved chats -------------------------------------------------------------------
 
 
@@ -346,7 +387,7 @@ async def test_chats_survive_a_restart(tmp_path):
         async with open_sqlite_store(url, ttl_seconds=60) as store:
             graph = build_graph(FakeLLM(dict(CHAT)), store.saver, today=lambda: TODAY)
             request = ChatRequest(session_id="session_12345", message=message)
-            return await ChatService(graph, store).handle(request, owner="me")
+            return await ChatService(graph, store).handle(request, user_id="me")
 
     await say("7 days in Italy, 1500 euros, 4 stars")
     spec = (await say("June 10, 2 people")).trip_spec
@@ -379,6 +420,45 @@ async def test_old_chats_are_deleted(tmp_path, database):
         await check(SessionStore(ttl_seconds=60))
 
 
+async def test_a_locked_database_breaks_only_that_write(tmp_path):
+    """Another program holds the file for a while. Afterwards everything must work again."""
+    from schemas.booking import Stay
+    from schemas.chat import ChatRequest
+    from schemas.user import User
+    from services.booking_store import open_booking_store
+    from services.user_store import open_user_store
+
+    path = tmp_path / "chats.db"
+    url = f"sqlite:///{path}"
+    stay = Stay(hotel_id="h", hotel_name="H", checkin=None, checkout="2027-06-13", rooms=[],
+                total="1", pay_now="1", pay_at_hotel="0", currency="USD", refundable=None,
+                cancellation_rules=[])
+    async with (
+        open_sqlite_store(url, 60) as chats, open_booking_store(url) as bookings, open_user_store(url) as users
+    ):
+        for store in (chats, bookings):
+            await store._conn.execute("PRAGMA busy_timeout = 20")
+        graph = build_graph(FakeLLM(dict(CHAT)), chats.saver, today=lambda: TODAY)
+        service = ChatService(graph, chats)
+        hello = ChatRequest(session_id="session_12345", message="hi")
+        await bookings.add_quote("q", "me", "pre", stay)
+
+        other = sqlite3.connect(path, isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError):
+            await bookings.claim("q")
+        with pytest.raises(sqlite3.OperationalError):
+            await chats.touch("t")
+        assert (await service.handle(hello, user_id="me")).status == "error"
+        other.execute("COMMIT")
+        other.close()
+
+        await bookings.list("me")
+        await users.add(User(user_id="me", full_name="M", email="m@example.com"), "hash")
+        assert await bookings.claim("q")
+        assert (await service.handle(hello, user_id="me")).status == "collecting"
+
+
 async def test_a_locked_new_file_is_tried_again(tmp_path, monkeypatch):
     real_setup, tries = AsyncSqliteSaver.setup, []
 
@@ -405,6 +485,7 @@ def test_app_with_a_database_starts_and_saves(tmp_path):
     path = tmp_path / "chats.db"
     settings = Settings(DATABASE_URL=f"sqlite:///{path}", OLLAMA_BASE_URL="http://127.0.0.1:9")
     with TestClient(create_app(settings=settings)) as client:
+        sign_up(client)
         assert send(client, "hello")["status"] == "collecting"
     assert path.exists()
 

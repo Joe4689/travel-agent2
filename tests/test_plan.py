@@ -17,7 +17,7 @@ from core.config import Settings
 from main import create_app
 from services.famous_sights import CATEGORIES as FAMOUS_CATEGORIES
 from services.place_recommendations import GeoapifyPlanService, MALL_CATEGORY, RESTAURANT_CATEGORY
-from tests.fakes import trip
+from tests.fakes import sign_up, trip
 
 
 def make_feature(place_id, name, lat, lon, address, *, cuisine=None, hours=None, website=None):
@@ -203,6 +203,7 @@ NY_EXTRACTION = trip(
 def test_frontend_plan_uses_coordinates_directly_and_stays_clean(chat_service):
     client, fake_geo = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         response = client.post(
             "/plan",
             json={
@@ -262,6 +263,7 @@ def test_frontend_plan_uses_coordinates_directly_and_stays_clean(chat_service):
 def test_frontend_plan_falls_back_to_hotel_name_when_coordinates_missing(chat_service):
     client, fake_geo = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         response = client.post(
             "/plan",
             json={
@@ -291,6 +293,7 @@ def test_frontend_plan_falls_back_to_hotel_name_when_coordinates_missing(chat_se
 def test_frontend_plan_requires_coordinates_or_hotel_name(chat_service, bad_payload):
     client, _ = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         assert client.post("/plan", json=bad_payload).status_code == 422
 
 
@@ -305,6 +308,7 @@ def test_chat_plan_test_returns_all_three_stages_using_hotel_coordinates(
 
     client, fake_geo = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         collecting = client.post(
             "/chat/plan/test",
             json={"session_id": "session_plan_1", "message": NY_MSG},
@@ -344,6 +348,7 @@ def test_chat_plan_test_falls_back_to_hotel_name_when_liteapi_has_no_coords(
 
     client, fake_geo = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         client.post("/chat/plan/test", json={"session_id": "session_plan_2", "message": NY_MSG})
         confirmed = client.post(
             "/chat/plan/test", json={"session_id": "session_plan_2", "message": "yes"}
@@ -363,6 +368,7 @@ def test_chat_plan_test_degrades_gracefully_if_geoapify_fails(
 
     client, _ = make_plan_client(chat_service, fail_places=True)
     with client:
+        sign_up(client)
         client.post("/chat/plan/test", json={"session_id": "session_plan_3", "message": NY_MSG})
         confirmed = client.post(
             "/chat/plan/test", json={"session_id": "session_plan_3", "message": "yes"}
@@ -378,6 +384,7 @@ def test_chat_plan_test_degrades_gracefully_if_geoapify_fails(
 def test_both_new_endpoints_appear_in_openapi_docs(chat_service):
     client, _ = make_plan_client(chat_service)
     with client:
+        sign_up(client)
         schema = client.get("/openapi.json").json()
     assert "/chat/plan/test" in schema["paths"]
     assert "/plan" in schema["paths"]

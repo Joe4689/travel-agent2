@@ -11,6 +11,7 @@ from pathlib import Path
 import pycountry
 import pytest
 
+from agents.form_note import form_note
 from agents.grounding import tidy_extraction
 from agents.merge import merge
 from schemas.trip import ALLOWED_CURRENCIES, Extraction, TripSpec
@@ -47,3 +48,11 @@ def test_every_offered_currency_and_nationality_is_understood():
     for code in OPTIONS["nationalities"]:
         trip = send(f"My nationality is {code}.", {"message_type": "trip_info", "updates": {"guest_nationality": code}})
         assert trip.guest_nationality == code
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
+def test_form_without_model(case):
+    found = form_note(case["message"])
+    assert found is not None
+    saved = send(case["message"], found.model_dump(), case["trip"]).model_dump(mode="json")
+    assert {key: saved[key] for key in case["saved"]} == case["saved"]

@@ -74,9 +74,43 @@ async def test_chat_structured_raises_on_bad_payload():
         await make_client(handler).chat_structured([], {})
 
 
-async def test_chat_structured_raises_on_http_error():
+async def test_a_missing_model_is_named_in_the_error():
+    # Ollama answers 404 on a correct URL when the model isn't installed
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"error": "model not found"})
+        model = json.loads(request.content)["model"]
+        return httpx.Response(404, json={"error": f"model '{model}' not found"})
 
-    with pytest.raises(LLMClientError):
+    client = make_client(handler)
+    client.model = "missing:4b"
+    with pytest.raises(LLMClientError) as error:
+        await client.chat_structured([], {})
+    first_line = error.value.message.splitlines()[0]
+    assert "Ollama says: model 'missing:4b' not found" in first_line
+    assert "404 Not Found" in first_line
+
+
+@pytest.mark.parametrize("answer", [
+    {"text": "404 page not found"},
+    {"json": ["unexpected"]},
+    {"json": {"error": {"code": 1}}},
+])
+async def test_an_http_error_without_an_explanation_still_raises_cleanly(answer):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, **answer)
+
+    with pytest.raises(LLMClientError, match="404 Not Found") as error:
         await make_client(handler).chat_structured([], {})
+    assert "Ollama says" not in error.value.message
+
+
+async def test_the_configured_model_and_url_are_the_ones_called(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "llama3.1:8b")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/")
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"], seen["model"] = str(request.url), json.loads(request.content)["model"]
+        return httpx.Response(200, json={"message": {"content": "{}"}})
+
+    await make_client(handler).chat_structured([], {})
+    assert seen == {"url": "http://localhost:11434/api/chat", "model": "llama3.1:8b"}

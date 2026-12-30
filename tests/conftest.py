@@ -4,13 +4,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agents.graph import build_graph
+import core.passwords as passwords
 import services.chat_service as chat_module
 import services.hotel_recommendations as hotel_api
 import services.place_recommendations as places_api
 from core.config import Settings, get_settings
 from main import create_app
 from services.chat_service import ChatService
-from tests.fakes import CHAT, FakeLLM
+from tests.fakes import CHAT, FakeLLM, sign_up
 
 TODAY = date(2026, 11, 21)
 
@@ -23,6 +24,8 @@ def isolated(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
     hotel_api._details_cache.clear()
+    # the real cost is a third of a second for every login; test_auth.py checks it once
+    monkeypatch.setattr(passwords, "N", 16)
     monkeypatch.setattr(hotel_api, "RETRY_DELAY", 0)
     monkeypatch.setattr(hotel_api, "RATE_LIMIT_DELAY", 0)
     monkeypatch.setattr(chat_module, "EMPTY_SEARCH_DELAY", 0)
@@ -43,5 +46,7 @@ def chat_service(fake_llm) -> ChatService:
 
 @pytest.fixture
 def client(chat_service) -> TestClient:
+    """A browser with a logged-in traveller."""
     with TestClient(create_app(chat_service=chat_service)) as test_client:
+        sign_up(test_client)
         yield test_client

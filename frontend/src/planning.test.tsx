@@ -1,15 +1,21 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TripSpec } from './api'
 import { currencyName, countryName } from './design'
 import options from './options.json'
 import { Confirmation, Planner } from './planning'
 import { emptyTrip, rome } from './testData'
+import type { TripChanges } from './tripNote'
 
 const onSend = vi.fn<(message: string) => Promise<TripSpec | null>>()
 
 function planner(trip: TripSpec) {
-  return <Planner trip={trip} status="collecting" turns={[]} canReview={false} pending={false} pendingMessage="" error="" lodging={false}
+  return <Page trip={trip} />
+}
+function Page({ trip }: { trip: TripSpec }) {
+  const [changes, setChanges] = useState<TripChanges>({})
+  return <Planner trip={trip} changes={changes} onChanges={setChanges} status="collecting" turns={[]} canReview={false} pending={false} pendingMessage="" error="" lodging={false}
     composer={null} hotelCount={0} online onRetryConnection={() => {}} destinationContext={null} draft="" onDraft={() => {}} onSend={onSend} />
 }
 

@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from agents.reply import FALLBACK, QUESTIONS
+from agents.reply import FALLBACK
 from core.exceptions import LLMClientError
 from schemas.chat import ChatRequest
 from services.chat_service import ERROR_REPLY
@@ -56,7 +56,7 @@ def test_first_message(client):
     )
 
     assert body["reply"] == (
-        f"{QUESTIONS['start_date']} {QUESTIONS['party_size']}"
+        "Sure! To plan your trip, could you tell me your start date and the number of travellers?"
     )
 
     assert body["status"] == "collecting"
@@ -88,7 +88,9 @@ def test_the_four_turn_example_through_the_api(client):
     body = send(client, "yes")
 
     assert body["reply"] == (
-        "Trip confirmed. How much can you spend on accommodation?"
+        "Trip confirmed. To search for hotels, I still need to know the city you'd like to stay in, "
+        "your accommodation budget for the whole stay, how everyone is split into rooms "
+        "(and the age of any child) and your nationality. You can send it all in one message."
     )
 
     assert body["status"] == "confirmed"

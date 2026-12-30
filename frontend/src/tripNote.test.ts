@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import cases from '../../tests/golden/form_messages.json'
 import type { TripSpec } from './api'
 import { emptyTrip, rome } from './testData'
-import { draftRooms, guestCount, noteProblem, tripNote, tripParts, unsavedChanges, type TripChanges } from './tripNote'
+import { hasUnsentDetails } from './planning'
+import { carryInterests, draftRooms, guestCount, noteProblem, tripNote, tripParts, unsavedChanges, type TripChanges } from './tripNote'
 
 const note = (changes: TripChanges, trip = emptyTrip) => tripNote(tripParts(changes, trip))
 
@@ -34,6 +35,24 @@ describe('trip note', () => {
 
   it('never carries an old amount into a new currency', () => {
     expect(note({ currency: 'JPY', lodgingScope: 'total' }, rome)).toBe('Change my budget currency to JPY.')
+  })
+
+  it('asks for an amount with "per person" instead of dropping the choice', () => {
+    const changes: TripChanges = { city: 'Rome', lodgingScope: 'per_person' }
+    expect(noteProblem(changes, emptyTrip)).toBe('Enter an accommodation budget too, so that “Per person” has an amount.')
+    expect(noteProblem({ ...changes, lodging: '900' }, emptyTrip)).toBe('')
+    expect(noteProblem({ city: 'Rome', lodgingScope: 'total' }, emptyTrip)).toBe('')
+  })
+
+  it('knows when the chat already saved what the form holds', () => {
+    expect(hasUnsentDetails({ city: 'rome', country: 'Italy', days: '4' }, rome)).toBe(false)
+    expect(hasUnsentDetails({ city: 'Rome', days: '5' }, rome)).toBe(true)
+  })
+
+  it('carries interests over from the chat', () => {
+    expect(carryInterests({ interests: ['food'] }, [], ['history'])).toEqual({ interests: ['history', 'food'] })
+    expect(carryInterests({ interests: ['food', 'history'] }, ['history'], [])).toEqual({ interests: ['food'] })
+    expect(carryInterests({ days: '4' }, [], ['history'])).toEqual({ days: '4' })
   })
 
   it('counts adults and children as travelers', () => {

@@ -37,7 +37,7 @@ RATE_LIMIT_DELAY = 1.0  # the same, after HTTP 429
 
 # LiteAPI's own default; `limit` caps the hotels it looks at, not the ones available
 HOTELS_SEARCHED = 200
-# one details request each, so only the most promising affordable hotels get one
+# at most one details request each, so only the most promising affordable hotels are looked at
 MAX_DETAIL_LOOKUPS = 40
 DETAIL_WORKERS = 4  # LiteAPI answers 429 when asked too fast
 
@@ -773,10 +773,13 @@ def find_hotels(
         affordable = affordable[:MAX_DETAIL_LOOKUPS]
 
     hotels = []
+    listed = _listed_details(rates_response)
 
     if affordable:
         with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
-            found = pool.map(lambda item: _hotel_record(*item, currency), affordable)
+            found = pool.map(
+                lambda item: _hotel_record(*item, currency, listed.get(item[0])), affordable
+            )
             hotels = [hotel for hotel in found if hotel is not None]
 
         outcome.missing_details = len(affordable) - len(hotels)
@@ -809,6 +812,28 @@ def _listed_ratings(rates_response: dict) -> dict[str, Decimal]:
     return ratings
 
 
+def _listed_details(rates_response: dict) -> dict[str, dict]:
+    """The hotels that the rates describe completely, so that they need no request of their own."""
+    listed = rates_response.get("hotels")
+    complete = {}
+
+    for hotel in listed if isinstance(listed, list) else []:
+        if not isinstance(hotel, dict) or not isinstance(hotel.get("id"), str):
+            continue
+
+        details = {**hotel, "starRating": hotel.get("stars")}
+
+        if (
+            all(isinstance(details.get(key), str) and details[key].strip() for key in ("name", "address"))
+            and _stars(details["starRating"]) is not None
+            and _amount(details.get("rating"))
+            and _hotel_coordinates(details) != (None, None)
+        ):
+            complete[hotel["id"]] = details
+
+    return complete
+
+
 def _stars(value) -> float | None:
     stars = _amount(value)
     return float(stars) if stars is not None and 0 < stars <= 5 else None
@@ -832,11 +857,11 @@ def hotel_details(hotel_id: str) -> dict:
 
 
 def _hotel_record(
-    hotel_id: str, stay_total: Decimal, offer_id: str | None, currency: str
+    hotel_id: str, stay_total: Decimal, offer_id: str | None, currency: str, listed: dict | None = None
 ) -> dict | None:
     """One hotel ready to show, or None so a bad record never costs the other hotels."""
     try:
-        details = hotel_details(hotel_id)
+        details = listed or hotel_details(hotel_id)
 
     except (OSError, RuntimeError, ValueError):
         logger.warning("Could not fetch details for hotel %s", hotel_id, exc_info=True)
