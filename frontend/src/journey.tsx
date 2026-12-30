@@ -15,6 +15,11 @@ function Stars({ hotel }: { hotel: Hotel }) {
   return hotel.stars == null ? 'Star rating unavailable' : plural(hotel.stars, 'star')
 }
 
+function Reason({ hotel }: { hotel: Hotel }) {
+  if (!hotel.recommendation_reason) return null
+  return <p className="reason"><Icon name="auto_awesome" /><span><strong>Why it’s recommended</strong> {hotel.recommendation_reason}</span></p>
+}
+
 function StarRow({ hotel }: { hotel: Hotel }) {
   if (hotel.stars == null || hotel.stars < 1) return <p className="eyebrow">Star rating unavailable</p>
   return <p className="star-row" aria-label={plural(hotel.stars, 'star') + ' hotel'}>
@@ -40,6 +45,8 @@ export function Hotels({ trip, hotels, status, reply, compared, selected, onComp
   const results = hotels.filter(hotel => (!stars || hotel.stars === Number(stars)) &&
     (!score || (hotel.guest_score != null && Number(hotel.guest_score) >= Number(score))) &&
     (!price || Number(hotel.stay_total) <= Number(price)))
+  // The backend only sends reasons when the AI ranked the offers; otherwise they come by guest score.
+  const personalized = hotels.some(hotel => hotel.recommendation_reason)
   if (sort === 'price') results.sort((a, b) => Number(a.stay_total) - Number(b.stay_total))
 
   return <div className="stack">
@@ -51,7 +58,7 @@ export function Hotels({ trip, hotels, status, reply, compared, selected, onComp
     {hotels.length === 0 ? <Empty icon="villa" title={status === 'confirmed' ? 'Accommodation for your journey' : 'Confirm your trip to continue'}>
       <p>{status === 'confirmed' ? reply : 'Return to your planner to complete and confirm your trip details.'}</p>
       {status === 'confirmed' ? <button className="button primary" onClick={onPreferences}>Set accommodation preferences</button> : <a href="#planner" className="button primary">Return to planner</a>}
-      <p className="muted">Hotel search currently supports New York stays of at least two days, priced in USD.</p>
+      <p className="muted">Hotel search needs a city, your nationality, who sleeps in each room, an accommodation budget and a trip of at least two days.</p>
     </Empty> : <>
       <section className="card filters" aria-label="Filter hotel results">
         <label>Maximum stay total{trip?.budget_currency && ' (' + trip.budget_currency + ')'}
@@ -66,7 +73,7 @@ export function Hotels({ trip, hotels, status, reply, compared, selected, onComp
         <label>Sort by<select value={sort} onChange={event => setSort(event.target.value)}><option value="recommended">Recommendation order</option><option value="price">Lowest stay total</option></select></label>
         <button className="button outline" onClick={onPreferences}>Edit search preferences</button>
       </section>
-      <p role="status" className="muted">Showing {results.length} of {hotels.length} live {hotels.length === 1 ? 'offer' : 'offers'}, {sort === 'price' ? 'lowest stay total first' : 'ranked by guest score'}. Select up to three to compare. Prices are full-stay totals for all your rooms.</p>
+      <p role="status" className="muted">Showing {results.length} of {hotels.length} live {hotels.length === 1 ? 'offer' : 'offers'}, {sort === 'price' ? 'lowest stay total first' : personalized ? 'recommended by AI for your interests' : 'ranked by guest score'}. Select up to three to compare. Prices are full-stay totals for all your rooms.</p>
       {results.length === 0 && <Empty icon="search" title="No stays match these filters"><button className="button outline" onClick={() => { setStars(''); setScore(''); setPrice('') }}>Clear filters</button></Empty>}
       <div className="hotel-grid">{results.map(hotel => {
         const checked = compared.some(item => item.hotel_id === hotel.hotel_id)
@@ -82,8 +89,10 @@ export function Hotels({ trip, hotels, status, reply, compared, selected, onComp
           <div className="card-body">
             <StarRow hotel={hotel} />
             <h2>{hotel.name}</h2>
+            {hotel.address && <p className="address"><Icon name="location_on" />{hotel.address}</p>}
             {hotel.guest_score == null ? <p className="muted">Guest score unavailable</p> :
               <p className="score"><span className="score-badge">{hotel.guest_score}</span> guest score out of 10</p>}
+            <Reason hotel={hotel} />
           </div>
           <div className="card-actions">
             <div><strong className="price">{money(hotel.stay_total, hotel.currency)}</strong>
@@ -106,6 +115,8 @@ export function Comparison({ hotels, trip, selected, onSelect }: {
     ['Total stay price', (hotel: Hotel) => money(hotel.stay_total, hotel.currency)],
     ['Star classification', (hotel: Hotel) => hotel.stars == null ? 'Unavailable' : plural(hotel.stars, 'star')],
     ['Guest score', (hotel: Hotel) => hotel.guest_score == null ? 'Unavailable' : hotel.guest_score + ' / 10'],
+    ['Address', (hotel: Hotel) => hotel.address ?? 'Unavailable'],
+    ['Why it’s recommended', (hotel: Hotel) => hotel.recommendation_reason ?? 'No specific match found'],
     ['Trip budget after stay', (hotel: Hotel) => {
       const balance = budgetNumbers(trip, hotel).balance
       return balance == null ? 'Unavailable' : money(balance, hotel.currency)

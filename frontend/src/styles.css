@@ -274,8 +274,22 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
 .details-form { padding: 16px 24px; }
 .details-form form { margin-top: 12px; }
 .details-form form > button { justify-self: start; }
+.line { display: block; }
+.detail-inputs .wide { grid-column: 1 / -1; min-width: 0; }
+.detail-inputs legend { font-size: .875rem; font-weight: 600; margin-bottom: 4px; }
+.field { display: grid; gap: 4px; align-content: start; min-width: 0; }
+.field .muted { font-size: .75rem; }
+.detail-inputs .check { display: inline-flex; font-weight: 400; margin-right: 8px; }
+.detail-inputs input[readonly] { background: var(--stone); }
+.rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; align-items: start; }
+.rooms > .button { justify-self: start; grid-column: 1 / -1; }
+.room { display: grid; gap: 8px; min-width: 0; padding: 8px 12px 12px; border: 1px solid var(--border); border-radius: 4px; }
+.room legend { padding-inline: 4px; }
+.child { display: flex; align-items: end; gap: 12px; }
+.child label { flex: 1; min-width: 0; }
+.child .text-link { min-height: 42px; }
 .detail-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; min-width: 0; }
-.detail-inputs label, .filters label { display: grid; gap: 4px; }
+.detail-inputs label, .filters label { display: grid; gap: 4px; align-content: start; }
 .confirmation { max-width: 944px; margin: auto; }
 .confirmation .card, .overview-hero { overflow: hidden; }
 .confirmation-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; padding: clamp(20px, 4vw, 48px); }
@@ -301,6 +315,11 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
 .star-row { display: flex; gap: 1px; color: #b08a3e; }
 .star-row .icon { font-size: 1.05rem; font-variation-settings: 'FILL' 1; }
 .score { display: flex; align-items: center; gap: 8px; font-size: .875rem; color: var(--muted); }
+.address { display: flex; gap: 4px; margin-bottom: 8px; font-size: .875rem; color: var(--muted); }
+.address .icon { font-size: 1.05rem; margin-top: 2px; }
+.reason { display: flex; gap: 8px; margin-top: 12px; padding: 10px 12px; border-left: 2px solid var(--sage); background: #eef2ec; font-size: .875rem; }
+.reason .icon { color: #536252; font-size: 1.1rem; margin-top: 2px; }
+.reason strong { display: block; }
 .score-badge { padding: 2px 8px; border-radius: 6px; background: var(--forest); color: var(--white); font-weight: 600; }
 .price { font-size: 1.25rem; font-weight: 700; line-height: 1.2; letter-spacing: -.01em; }
 .stay-mark .icon { font-size: 2rem; }

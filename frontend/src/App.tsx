@@ -106,9 +106,9 @@ export function App() {
     }
   }, [session])
 
-  async function submit(text: string) {
+  async function submit(text: string): Promise<TripSpec | null> {
     const message = text.trim()
-    if (!message || message.length > 1000 || activeRequest.current) return false
+    if (!message || message.length > 1000 || activeRequest.current) return null
 
     activeRequest.current = true
     setPending(true)
@@ -123,7 +123,7 @@ export function App() {
           turns: [...current.turns, { message, reply: result.reply, failed: true }],
         }))
         setError(result.reply)
-        return false
+        return null
       }
       const extractionFailed = result.reply === extractionFallback
       const hotelIds = new Set(result.hotels.map(hotel => hotel.hotel_id))
@@ -142,16 +142,16 @@ export function App() {
       }))
       if (extractionFailed) {
         setError(result.reply)
-        return false
+        return null
       }
       setDraft(current => current.trim() === message ? '' : current)
       setPlanningDestination(current => current === planningDestination ? null : current)
       setLodging(false)
-      return true
+      return result.trip_spec ?? session.trip
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not send your note. Please try again.')
       void checkHealth().then(setOnline)
-      return false
+      return null
     } finally {
       activeRequest.current = false
       setPending(false)
