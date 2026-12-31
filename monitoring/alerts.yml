@@ -1,0 +1,24 @@
+groups:
+  - name: travel-planner
+    rules:
+      - alert: BackendDown
+        expr: up{job="travel-planner"} == 0
+        for: 1m
+        annotations:
+          summary: The backend is not running, or METRICS_PORT is not set.
+
+      - alert: AIFailing
+        expr: sum(increase(travel_llm_calls_total{result!="ok"}[10m])) > 3
+        annotations:
+          summary: The AI model failed more than 3 times in 10 minutes. Is Ollama running?
+
+      - alert: SlowAnswers
+        expr: histogram_quantile(0.95, sum by (le) (rate(travel_chat_reply_seconds_bucket[10m]))) > 60
+        for: 5m
+        annotations:
+          summary: Some travelers wait longer than a minute for an answer.
+
+      - alert: HotelSearchFailing
+        expr: sum(increase(travel_hotel_searches_total{result=~"error|timeout"}[15m])) > 3
+        annotations:
+          summary: More than 3 hotel searches failed in 15 minutes.

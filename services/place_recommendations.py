@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import random
+import re
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from html import unescape
@@ -421,6 +422,7 @@ class GeoapifyPlanService:
         category: str,
         place_type: str,
         limit: int,
+        conditions: str = "",
     ) -> list[PlanPlace]:
         # Geoapify Places API takes lon,lat order for circle filter & proximity bias
         data = await self._get_json(
@@ -430,6 +432,8 @@ class GeoapifyPlanService:
                 "filter": f"circle:{longitude},{latitude},{radius_meters}",
                 "bias": f"proximity:{longitude},{latitude}",
                 "limit": limit,
+                # every condition must be met
+                **({"conditions": conditions} if conditions else {}),
             },
         )
         features = data.get("features") or []
@@ -579,7 +583,10 @@ class GeoapifyPlanService:
         famous_sights: bool = True,
         budget_direction: BudgetDirectionPlaceholder | None = None,
         activity_preferences: ActivityPreferencesPlaceholder | None = None,
+        diets: Sequence[str] = (),
+        cuisines: Sequence[str] = (),
     ) -> TestingTripPlan:
+        """`diets` puts restaurants marked for them first; `cuisines` is a favourite now and then."""
         preferences = activity_preferences or ActivityPreferencesPlaceholder()
         activities, excluded, notes = chosen_interests(interests, preferences)
         with_restaurants = RESTAURANT not in excluded
@@ -603,7 +610,7 @@ class GeoapifyPlanService:
         limit = min(MAX_PLACES, max(20, num_days * 4))
         gate = asyncio.Semaphore(MAX_PARALLEL_REQUESTS)
 
-        async def search(category: str, place_type: str) -> list[PlanPlace]:
+        async def search(category: str, place_type: str, conditions: str = "") -> list[PlanPlace]:
             async with gate:
                 return await self._search_category(
                     latitude=anchor.latitude,
@@ -612,12 +619,24 @@ class GeoapifyPlanService:
                     category=category,
                     place_type=place_type,
                     limit=limit,
+                    conditions=conditions,
                 )
+
+        async def for_diet() -> list[PlanPlace]:
+            if not with_restaurants or not diets:
+                return []
+            try:
+                # Geoapify writes gluten_free
+                return await search(RESTAURANT_CATEGORY, "restaurant", ",".join(diets).replace("-", "_"))
+            except PlanServiceError:
+                logger.warning("could not search for restaurants for this diet")
+                return []
 
         async def no_sights() -> list[PlanPlace]:
             return []
 
-        famous, *found = await asyncio.gather(
+        suitable, famous, *found = await asyncio.gather(
+            for_diet(),
             self._famous(anchor, notes) if with_famous else no_sights(),
             *([search(RESTAURANT_CATEGORY, "restaurant")] if with_restaurants else []),
             *(
@@ -644,6 +663,14 @@ class GeoapifyPlanService:
         # leave more afternoons to the interests of a traveller who named some
         has_wishes = bool(interests or preferences.preferred_categories)
         sights = SightPool(famous, num_days if has_wishes else 2 * num_days)
+        diet = " and ".join(diets)
+        other_meals = 0
+        # with only two or three suitable places, going back beats a place that may not suit
+        suitable_meals = PlacePool(suitable, repeat=True)
+        favourites = PlacePool([
+            place for place in restaurants
+            if not diets and set(cuisines) & set(re.split(r"[;,\s]+", (place.cuisine or "").lower()))
+        ])
         meals = PlacePool(restaurants, repeat=True)
         outings = ActivityPools([PlacePool(places, visited=visited) for places in found])
 
@@ -664,7 +691,12 @@ class GeoapifyPlanService:
                     if start_date else None
                 )
                 if name in MEALS:
-                    place = meals.take(moment, today)
+                    place = suitable_meals.take(moment, today)
+                    if place is None and name == "dinner" and day_index % 2 == 0:
+                        place = favourites.take(moment, today)
+                    if place is None:
+                        place = meals.take(moment, today)
+                        other_meals += place is not None
                 else:
                     def fits(option: PlanPlace) -> bool:
                         return is_open(option, moment) and all(v.id != option.id for v in visited)
@@ -689,6 +721,18 @@ class GeoapifyPlanService:
             stops = [(place.latitude, place.longitude) for _, place in chosen]
             async with gate:
                 return await self._route_legs([hotel, *stops, hotel], mode)
+
+        if diet and with_restaurants:
+            if not suitable:
+                notes.append(
+                    f"No restaurant near your hotel is marked as {diet}, so please check the menus before you go."
+                )
+            else:
+                notes.append(f"Restaurants marked as {diet} come first, because you told us about it.")
+                if other_meals:
+                    notes.append(f"{other_meals} meal(s) are at places without that mark, so check their menus.")
+        if preferences.pace == "relaxed":
+            notes.append("Mornings are free, for a relaxed pace.")
 
         routes = await asyncio.gather(
             *(route(chosen, mode) for chosen in choices for mode in ("walk", "drive"))

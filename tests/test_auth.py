@@ -160,6 +160,7 @@ def test_guessing_passwords_is_limited(chat_service):
 PRIVATE = [
     ("POST", "/chat"), ("POST", "/plan"), ("POST", "/bookings/quote"), ("POST", "/bookings"),
     ("GET", "/bookings"), ("GET", "/bookings/q1"), ("POST", "/bookings/q1/cancel"),
+    ("GET", "/memory"), ("PATCH", "/memory"), ("DELETE", "/memory"),
 ]
 
 

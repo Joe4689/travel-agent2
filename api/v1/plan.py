@@ -12,6 +12,7 @@ from schemas.plan import (
 )
 from schemas.user import User
 from services.chat_service import ChatService
+from services.memory import TravelPreferences
 from services.place_recommendations import GeoapifyPlanService, PlanServiceError
 
 logger = logging.getLogger(__name__)
@@ -142,10 +143,16 @@ async def chat_plan_test(
 async def create_plan(
     body: PlanRequest,
     request: Request,
+    user: User = Depends(current_user),
+    chat_service: ChatService = Depends(get_chat_service),
     plan_service: GeoapifyPlanService = Depends(get_plan_service),
 ) -> FrontendTripPlanResponse:
     # here and not above, so that a refused or invalid request doesn't use up the daily limit
     limit_plan(request)
+    known = await chat_service.known_about(user.user_id) or TravelPreferences()
+    activities = body.activity_preferences
+    if known.pace and "pace" not in activities.model_fields_set:
+        activities = activities.model_copy(update={"pace": known.pace})
     testing_plan = await plan_service.build_plan(
         city=body.city,
         country=body.country,
@@ -159,6 +166,8 @@ async def create_plan(
         interests=body.interests,
         famous_sights=body.famous_sights,
         budget_direction=body.budget_direction,
-        activity_preferences=body.activity_preferences,
+        activity_preferences=activities,
+        diets=known.diets,
+        cuisines=known.cuisines,
     )
     return plan_service.to_frontend_response(testing_plan)

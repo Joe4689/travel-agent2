@@ -130,7 +130,7 @@ def test_empty_context_reads_naturally():
     system = build_messages("hi", TripSpec(), TODAY)[0]["content"]
     assert "nothing yet" in system
     assert "None" not in system
-    assert '"$" or "pounds"' in system
+    assert '"$", "£"' in system
 
 
 def test_prompt_template_has_only_known_placeholders():

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 import services.chat_service as chat_module
 import services.hotel_recommendations as hotel_api
+import services.place_recommendations as places_module
 from core.config import Settings
 from main import create_app
 from services.famous_sights import CATEGORIES as FAMOUS_CATEGORIES
@@ -389,3 +390,89 @@ def test_both_new_endpoints_appear_in_openapi_docs(chat_service):
     assert "/chat/plan/test" in schema["paths"]
     assert "/plan" in schema["paths"]
     assert "/chat" in schema["paths"]
+
+
+# ---- what is remembered about the traveller
+
+
+def meal(place_id, cuisine=None):
+    return make_feature(place_id, f"Place {place_id}", 40.76, -73.97, "New York", cuisine=cuisine)
+
+
+async def plan_for(monkeypatch, *, marked=(), others=("r1", "r2", "r3"), days=2, **known):
+    service = GeoapifyPlanService(Settings(GEOAPIFY_API_KEY="k"))
+    asked = []
+
+    async def search(self, *, category, place_type, conditions="", **_):
+        if category != RESTAURANT_CATEGORY:
+            return []
+        asked.append(conditions)
+        features = [meal(m) for m in marked] if conditions else [
+            meal(o) if isinstance(o, str) else meal(*o) for o in others]
+        return [places_module._read_place(f["properties"], place_type, "x") for f in features]
+
+    async def legs(self, stops, mode):
+        return [(100, 1)] * (len(stops) - 1)
+
+    monkeypatch.setattr(GeoapifyPlanService, "_search_category", search)
+    monkeypatch.setattr(GeoapifyPlanService, "_route_legs", legs)
+    plan = await service.build_plan(
+        city="New York", country="United States", num_days=days, latitude=40.76, longitude=-73.97,
+        famous_sights=False, **known)
+    return [s.place.id for d in plan.days for s in d.slots], plan.warnings, asked
+
+
+async def test_restaurants_for_a_diet_come_first(monkeypatch):
+    meals, warnings, asked = await plan_for(monkeypatch, marked=["v1", "v2"], diets=["vegetarian", "gluten-free"])
+    assert set(meals) == {"v1", "v2"}
+    assert "vegetarian,gluten_free" in asked
+    assert "Restaurants marked as vegetarian and gluten-free come first, because you told us about it." in warnings
+
+
+async def test_other_restaurants_fill_in_with_a_warning(monkeypatch):
+    # one place can't be both lunch and dinner of a day
+    meals, warnings, _ = await plan_for(monkeypatch, marked=["v1"], diets=["vegan"])
+    assert meals == ["v1", "r1", "v1", "r2"]
+    assert "2 meal(s) are at places without that mark, so check their menus." in warnings
+
+
+async def test_no_restaurant_for_a_diet_is_said_openly(monkeypatch):
+    meals, warnings, _ = await plan_for(monkeypatch, diets=["halal"])
+    assert meals and any("No restaurant near your hotel is marked as halal" in w for w in warnings)
+
+
+async def test_a_favourite_cuisine_comes_now_and_then(monkeypatch):
+    others = ["r1", "r2", "r3", ("s1", "sushi;asian"), ("s2", "sushi")]
+    meals, warnings, asked = await plan_for(monkeypatch, others=others, days=2, cuisines=["sushi"])
+    assert meals == ["r1", "s1", "r2", "r3"]
+    assert asked == [""] and not any("marked" in w for w in warnings)
+
+
+def test_the_plan_uses_what_the_account_told_the_chat(chat_service, monkeypatch):
+    from services.memory import TravelPreferences
+
+    client, _ = make_plan_client(chat_service)
+    seen = {}
+
+    async def known(user_id):
+        seen["user"] = user_id
+        return TravelPreferences(diets=["vegan"], cuisines=["thai"], pace="relaxed")
+
+    real = GeoapifyPlanService.build_plan
+
+    async def build(self, **kwargs):
+        seen.update(kwargs)
+        return await real(self, **kwargs)
+
+    monkeypatch.setattr(chat_service, "known_about", known)
+    monkeypatch.setattr(GeoapifyPlanService, "build_plan", build)
+    body = {"city": "New York", "country": "United States", "num_days": 1, "latitude": 40.76, "longitude": -73.97}
+    with client:
+        user = sign_up(client)
+        assert client.post("/plan", json=body).status_code == 200
+        assert (seen["diets"], seen["cuisines"], seen["activity_preferences"].pace) == (
+            ["vegan"], ["thai"], "relaxed")
+        assert seen["user"] == user["user_id"]
+        # what the request asks for wins
+        client.post("/plan", json={**body, "activity_preferences": {"pace": "balanced"}})
+        assert seen["activity_preferences"].pace == "balanced"

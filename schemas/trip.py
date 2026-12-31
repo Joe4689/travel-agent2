@@ -599,3 +599,9 @@ class Extraction(BaseModel):
     )
 
     side_question: str | None = None
+
+    # asks what we remember from before, or wants it deleted
+    memory: Literal["ask", "forget"] | None = None
+
+    # lasting habits and tastes, in the traveller's words
+    about_me: list[str] = Field(default_factory=list)

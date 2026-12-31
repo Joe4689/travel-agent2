@@ -9,6 +9,7 @@ from api.v1.plan import test_router
 from core.config import Settings, get_settings
 from core.exceptions import register_exception_handlers
 from core.logging import configure_logging
+from core.metrics import HTTPMetrics, serve_metrics
 from core.security import DAY, RateLimiter
 from services.auth_service import AuthService
 from services.booking_service import BookingService
@@ -16,6 +17,7 @@ from services.booking_store import open_booking_store
 from services.chat_service import ChatService, build_chat_service
 from services.place_recommendations import GeoapifyPlanService, build_plan_service
 from services.session_store import open_sqlite_store, sqlite_path
+from services.sqlite_memory import open_memory_store
 from services.user_store import open_user_store
 
 logger = logging.getLogger(__name__)
@@ -43,7 +45,7 @@ def create_app(
             if chat_service is None:
                 logger.warning(
                     "DATABASE_URL is not set, so accounts, chats and bookings are lost "
-                    "when the app restarts."
+                    "when the app restarts, and travelers' preferences are not remembered."
                 )
             async with open_booking_store(None) as bookings, open_user_store(None) as users:
                 app.state.booking_service = BookingService(bookings)
@@ -55,13 +57,25 @@ def create_app(
             open_sqlite_store(settings.database_url, ttl) as store,
             open_booking_store(settings.database_url) as bookings,
             open_user_store(settings.database_url) as users,
+            open_memory_store(settings.database_url) as memory,
         ):
             app.state.auth_service = AuthService(users, login_seconds)
-            app.state.chat_service = build_chat_service(settings, store)
+            app.state.chat_service = build_chat_service(settings, store, memory)
             app.state.booking_service = BookingService(bookings)
             yield
 
-    app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan)
+    @asynccontextmanager
+    async def lifespan_with_metrics(app: FastAPI) -> AsyncIterator[None]:
+        stop = serve_metrics(settings.metrics_port, settings.metrics_host) if settings.metrics_port else None
+        try:
+            async with lifespan(app):
+                yield
+        finally:
+            if stop:
+                stop()
+
+    app = FastAPI(title=settings.app_name, version=settings.app_version, lifespan=lifespan_with_metrics)
+    app.add_middleware(HTTPMetrics)
     app.state.settings = settings
     app.state.rate_limiter = RateLimiter()
     if not use_database:
