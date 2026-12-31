@@ -143,6 +143,17 @@ class Settings(BaseSettings):
         validation_alias="ENABLE_TEST_ENDPOINTS"
     )
 
+    # numbers for Prometheus on a port of their own; off when not set
+    metrics_port: int | None = Field(
+        default=None,
+        validation_alias="METRICS_PORT"
+    )
+
+    metrics_host: str = Field(
+        default="127.0.0.1",
+        validation_alias="METRICS_HOST"
+    )
+
     log_level: str = Field(
         default="INFO",
         validation_alias="LOG_LEVEL"

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import httpx
 
 from core.config import Settings
 from core.exceptions import LLMClientError
+from core.metrics import LLM_CALLS, LLM_SECONDS, LLM_TOKENS, llm_task
 
 
 def _ollama_error(exc: Exception) -> str:
@@ -38,6 +40,22 @@ class OllamaClient:
         schema: dict[str, Any],
         max_tokens: int | None = None,
         free_order: bool = False,
+    ) -> str:
+        task, start, result = llm_task(schema), time.perf_counter(), "error"
+        try:
+            answer = await self._chat(messages, schema, max_tokens, free_order)
+            result = "ok"
+            return answer
+        except LLMClientError as exc:
+            if isinstance(exc.__cause__, httpx.TimeoutException):
+                result = "timeout"
+            raise
+        finally:
+            LLM_CALLS.labels(task, result).inc()
+            LLM_SECONDS.labels(task).observe(time.perf_counter() - start)
+
+    async def _chat(
+        self, messages: list[dict[str, str]], schema: dict[str, Any], max_tokens: int | None, free_order: bool
     ) -> str:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -81,4 +99,7 @@ class OllamaClient:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise LLMClientError("Ollama returned an invalid chat payload.")
+        for kind, name in (("read", "prompt_eval_count"), ("written", "eval_count")):
+            if isinstance(data.get(name), int):
+                LLM_TOKENS.labels(kind).inc(data[name])
         return content

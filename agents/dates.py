@@ -129,6 +129,16 @@ _DAY_AND_MONTH = re.compile(rf"\d(?:st|nd|rd|th)? (?:of )?(?:{_MONTH})\b|\b(?:{_
 _NEXT_MONTH = re.compile(r"\b(?:(?P<this>this)|next) month\b")
 
 
+def typed_year(text: str, today: date) -> int | None:
+    """The year in "3 May 2027". The 2000 in "from May 3, 2000 euro" is money."""
+    for match in re.finditer(r"(?<![\w.])(?P<before>[$€£] ?|(?:budget|under|max) )?(?P<year>20\d\d)\b(?P<after> ?[$€£]| ?[a-z]+)?", text):
+        year = int(match["year"])
+        money = match["before"] or Message(match["after"] or "").mentioned_currencies()
+        if not money and abs(year - today.year) <= 10:
+            return year
+    return None
+
+
 def months_named(msg: Message, today: date) -> set[date]:
     """The first days of the months that the message says, leaving out questions."""
     text = _statements(msg)
@@ -136,13 +146,13 @@ def months_named(msg: Message, today: date) -> set[date]:
     if _OTHER_TIME.search(text):
         return set()
 
-    year = re.search(r"\b20\d\d\b", text)
+    year = typed_year(text, today)
     found = set()
 
     for month, name in enumerate(MONTH_NAMES, start=1):
         if _MAY.search(text) if name == "may" else re.search(rf"\b(?:{name}|{name[:3]})\b", text):
             next_time = today.year + (month < today.month)
-            found.add(date(int(year[0]) if year else next_time, month, 1))
+            found.add(date(year or next_time, month, 1))
 
     for match in _NEXT_MONTH.finditer(text):
         first = today.replace(day=1)

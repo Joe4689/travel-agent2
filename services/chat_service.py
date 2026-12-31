@@ -7,10 +7,30 @@ from functools import lru_cache
 from time import monotonic
 from weakref import WeakValueDictionary
 
-from agents.graph import ACCOMMODATION, build_graph, note_shown_reply, run_turn
-from agents.reply import describe_rooms, hotel_question, show_number
+from agents.graph import (
+    ACCOMMODATION,
+    build_graph,
+    note_memory,
+    note_shown_reply,
+    read_state,
+    run_turn,
+    without_assumed,
+)
+from agents.memory import (
+    FORGOTTEN,
+    NOTICE,
+    UNAVAILABLE,
+    Command,
+    memory_command,
+    remember_reply,
+    with_notes,
+    memory_status,
+)
+from agents.reply import describe_rooms, hotel_question, show_number, summary
+from agents.traveller_facts import traveller_facts
 from core.cache import TTLCache
 from core.config import Settings
+from core.metrics import CHAT_MESSAGES, CHAT_SECONDS, HOTEL_SEARCHES, HOTEL_SECONDS, MEMORY, TRIPS_CONFIRMED
 from schemas.chat import ChatRequest, ChatResponse
 from schemas.country import get_country_code
 from schemas.trip import TripSpec, ALLOWED_CURRENCIES
@@ -25,7 +45,7 @@ from services.hotel_recommendations import (
 )
 from services.llm_client import OllamaClient
 from services.hotel_reranker import rerank_hotels
-from services.memory import MemoryStore
+from services.memory import MemoryStore, TravellerMemory, TravelPreferences
 from services.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -239,7 +259,7 @@ class ChatService:
         self.store = store
 
         # Long-Term Memory; without it, every chat starts from nothing
-        self._memory = memory
+        self.memory = TravellerMemory(memory) if memory is not None else None
 
         # AI hotel reranker configuration
         self._reranker = reranker_client
@@ -280,7 +300,15 @@ class ChatService:
         lock = self._locks.setdefault(thread_id, asyncio.Lock())
 
         async with lock:
-            response = await self._answer(request, thread_id, user_id)
+            start = monotonic()
+            if command := memory_command(request.message):
+                response = await self._about_memory(
+                    command, thread_id, user_id, request.session_id
+                )
+            else:
+                response = await self._answer(request, thread_id, user_id)
+                response = await self._save_notes(response, thread_id, user_id)
+                response = await self._learn(response, thread_id, user_id, request.session_id)
 
             if response.status != "error":
                 await self._remember(thread_id, response, user_id)
@@ -288,6 +316,8 @@ class ChatService:
             if response.status == "confirmed" and response.hotels:
                 self._shown.set(thread_id, response)
 
+            CHAT_MESSAGES.labels(response.status).inc()
+            CHAT_SECONDS.observe(monotonic() - start)
             return response
 
     def _hotels_shown(self, thread_id: str, spec: TripSpec) -> list[dict]:
@@ -296,22 +326,175 @@ class ChatService:
 
     async def _preferences(self, thread_id: str, user_id: str | None) -> dict | None:
         """What Long-Term Memory knows about this user, once, at the start of a chat."""
-        if self._memory is None or user_id is None:
+        try:
+            if self.memory is None or await read_state(self.graph, thread_id):
+                return None
+        except Exception:
+            logger.exception("could not read the chat")
+            return None
+
+        known = await self.known_about(user_id)
+        return known.model_dump(mode="json") if known else None
+
+    async def known_about(self, user_id: str | None) -> TravelPreferences | None:
+        """What is remembered, or None when there is nothing to use. Never fails."""
+        if self.memory is None or user_id is None:
             return None
 
         try:
-            state = await self.graph.aget_state({"configurable": {"thread_id": thread_id}})
-            if state.values:
-                return None
-
             async with asyncio.timeout(MEMORY_TIMEOUT):
-                known = await self._memory.retrieve(user_id)
-            return known.model_dump(mode="json") if known else None
+                saved = await self.memory.recall(user_id)
+            return saved if saved.enabled and not saved.is_empty() else None
 
         except Exception:
-            # a chat without memories is better than no chat
+            # an answer without memories is better than no answer
             logger.exception("could not load the traveller's preferences")
             return None
+
+    async def _note_facts(self, message: str, user_id: str | None) -> str:
+        """Save what the message says about food and pace, and return it in words if that worked."""
+        facts = traveller_facts(message)
+        if not facts or self.memory is None or user_id is None:
+            return ""
+
+        try:
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                saved = await self.memory.recall(user_id)
+                if not saved.enabled:
+                    return ""
+                changes = facts.changes(saved)
+                await self.memory.change(user_id, changes)
+            MEMORY.labels("fact_saved").inc()
+            return facts.in_words()
+
+        except Exception:
+            logger.exception("could not save the traveller's food or pace")
+            return ""
+
+    async def _remembered(self, user_id: str | None) -> dict:
+        if self.memory is None or user_id is None:
+            return memory_status(None)
+
+        try:
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                return memory_status(await self.memory.recall(user_id))
+        except Exception:
+            logger.exception("could not read the traveller's memory")
+            return memory_status(None)
+
+    async def _save_notes(
+        self, response: ChatResponse, thread_id: str, user_id: str | None
+    ) -> ChatResponse:
+        """Keep what the model found worth remembering, and say so."""
+        if self.memory is None or user_id is None or response.status == "error":
+            return response
+
+        try:
+            notes = (await read_state(self.graph, thread_id)).get("to_remember")
+            if not notes:
+                return response
+
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                new = await self.memory.add_notes(user_id, notes)
+            if new:
+                MEMORY.labels("fact_saved").inc(len(new))
+                return response.model_copy(update={"reply": with_notes(response.reply, new)})
+
+        except Exception:
+            logger.exception("could not save what the traveller said about themselves")
+
+        return response
+
+    async def _learn(
+        self, response: ChatResponse, thread_id: str, user_id: str | None, session_id: str
+    ) -> ChatResponse:
+        """Keep the preferences of a confirmed trip, and say so the first time."""
+        if self.memory is None or user_id is None or response.status != "confirmed":
+            return response
+
+        try:
+            state = await read_state(self.graph, thread_id)
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                told = bool((await self.memory.recall(user_id)).trips)
+                saved = await self.memory.learn(
+                    user_id, response.trip_spec, state.get("recalled", []), session_id
+                )
+
+            if saved.enabled and not told:
+                return response.model_copy(update={"reply": f"{response.reply} {NOTICE}"})
+
+        except Exception:
+            # the traveller still gets the answer that is ready
+            logger.exception("could not save the traveller's preferences")
+
+        return response
+
+    async def _about_memory(
+        self, command: Command, thread_id: str, user_id: str | None, session_id: str
+    ) -> ChatResponse:
+        """Turn memory on or delete it, without touching the conversation."""
+        try:
+            state = await read_state(self.graph, thread_id)
+        except Exception:
+            logger.exception("could not read the chat")
+            return ChatResponse(reply=ERROR_REPLY, trip_spec=None, status="error")
+
+        spec = TripSpec(**state.get("spec", {}))
+        confirmed = bool(state.get("confirmed"))
+        changes = {}
+
+        try:
+            if self.memory is None or user_id is None:
+                reply = UNAVAILABLE
+
+            else:
+                async with asyncio.timeout(MEMORY_TIMEOUT):
+                    if command == "forget":
+                        await self.memory.forget(user_id)
+                        MEMORY.labels("deleted").inc()
+                        reply = FORGOTTEN
+
+                    else:
+                        saved = await self.memory.turn_on(user_id)
+                        if confirmed:
+                            saved = await self.memory.learn(
+                                user_id, spec, state.get("recalled", []), session_id
+                            )
+                        reply = remember_reply(saved)
+
+                if "prev_spec" not in state:
+                    # the trip hasn't started, so it can still begin with these
+                    saved = await self.known_about(user_id)
+                    changes["preferences"] = saved.model_dump(mode="json") if saved else {}
+
+                elif command == "forget" and not confirmed:
+                    spec = without_assumed(spec)
+                    changes |= {
+                        "spec": spec.model_dump(mode="json"),
+                        "prev_spec": spec.model_dump(mode="json"),
+                        "recalled": [],
+                    }
+
+        except Exception:
+            logger.exception("the memory command %r failed", command)
+            reply, changes = UNAVAILABLE, {}
+
+        # the website shows its confirm button under a reply that ends with the summary
+        if state.get("awaiting_confirmation"):
+            reply = f"{reply} {summary(spec)}"
+
+        try:
+            await note_memory(self.graph, thread_id, reply=reply, **changes)
+        except Exception:
+            logger.exception("could not save the memory command in the chat")
+            await self._recover()
+
+        return ChatResponse(
+            reply=reply,
+            trip_spec=spec,
+            status="confirmed" if confirmed else "collecting",
+            hotels=self._hotels_shown(thread_id, spec) if confirmed else [],
+        )
 
     async def _remember(
         self, thread_id: str, response: ChatResponse, user_id: str | None = None
@@ -353,6 +536,26 @@ class ChatService:
             logger.exception("could not reset the chat database")
 
     async def _search(self, search_request: dict, **filters) -> HotelSearchOutcome:
+        key = json.dumps([search_request, filters], sort_keys=True, default=str)
+        if (known := self._searches.get(key)) is not None:
+            return known
+
+        start, result = monotonic(), "error"
+        try:
+            outcome = await self._find(search_request, **filters)
+            result = "found" if outcome.hotels else "nothing"
+            return outcome
+        except CitySelectionError:
+            result = "unclear_city"
+            raise
+        except HotelSearchError as exc:
+            result = "timeout" if exc.kind == "timeout" else "error"
+            raise
+        finally:
+            HOTEL_SEARCHES.labels(result).inc()
+            HOTEL_SECONDS.observe(monotonic() - start)
+
+    async def _find(self, search_request: dict, **filters) -> HotelSearchOutcome:
         key = json.dumps([search_request, filters], sort_keys=True, default=str)
         outcome = self._searches.get(key)
 
@@ -442,7 +645,9 @@ class ChatService:
                 thread_id,
                 request.message,
                 user_id=user_id,
-                preferences=await self._preferences(thread_id, user_id)
+                preferences=await self._preferences(thread_id, user_id),
+                noted=await self._note_facts(request.message, user_id),
+                remembered=await self._remembered(user_id)
             )
 
         except Exception:
@@ -480,6 +685,9 @@ class ChatService:
 
         if confirmed:
             missing = spec.missing_for_hotels()
+
+            if not state["was_confirmed"]:
+                TRIPS_CONFIRMED.inc()
 
             if spec.num_days == 1:
                 reply = ONE_DAY_REPLY

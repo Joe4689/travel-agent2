@@ -44,8 +44,11 @@
     "answer": {"message_type": "off_topic"}
   },
   {
+    "message": "what did I tell you about myself?",
+    "answer": {"message_type": "trip_info", "memory": "ask"}
+  },
+  {
     "message": "thanks!",
     "answer": {"message_type": "greeting"}
   }
 ]
-

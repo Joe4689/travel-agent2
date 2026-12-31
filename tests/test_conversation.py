@@ -3,8 +3,11 @@
 The model's answers are scripted, often with the mistakes that the real model made.
 """
 
+from datetime import date
+
 import pytest
 
+from agents.dates import months_named
 from agents.graph import build_graph, run_turn
 from agents.grounding import (
     Message,
@@ -363,6 +366,14 @@ def test_stated_days(text, days):
         ("for my wife and me", 2), ("travelling alone", 1), ("2 adults in one room", 2),
         ("3 rooms with 2 adults each", None), ("2 adults and our kids", None), ("2 or 3 people", None),
         ("me, my wife and our two kids", None), ("1000 EUR per person", None), ("4 days", None),
+        ("ok now i want spain 5 days from march 1, 1000 euros for me and my friend", 2),
+        ("me n my best friend", 2), ("my mom and i", 2), ("me & a friend", 2), ("im going with my sister", 2),
+        ("me and my friend and we need 1 room", 2),
+        ("me and my friends", None), ("me and my friend and my mom", None), ("me and my friend sara and ali", None),
+        ("me, my wife and my dad", None), ("me and my friend's family", None), ("me and my family", None),
+        ("my friend told me about rome", None), ("just me, a friend told me about it", None),
+        ("me and my friend went to rome last year", None), ("me and my friend love sushi", None),
+        ("900 euros for me, 700 euros for my friend", None),
     ],
 )
 def test_stated_people(text, people):
@@ -574,3 +585,30 @@ def test_logs_name_the_dropped_fields_but_not_their_values(caplog):
     with caplog.at_level("INFO"):
         merge(TripSpec(), Extraction(message_type="trip_info", updates={"guest_nationality": "Egyptian"}), "hello", TODAY)
     assert "guest_nationality" in caplog.text and "Egyptian" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "start"),
+    [
+        ("greece 5 days from may 3, 2000 euro", date(2027, 5, 3)),
+        ("greece from may 3, $2000", date(2027, 5, 3)),
+        ("greece from may 3, 2000 for all of us", date(2027, 5, 3)),
+        ("greece from may 3, budget 2025", date(2027, 5, 3)),
+        ("greece from may 3 2026", None),
+        ("greece from may 3, 2026, 2000 euro", None),
+    ],
+)
+def test_a_budget_is_not_the_year(text, start):
+    read = Extraction(message_type="trip_info", updates={"country": "Greece", "start_date": "2026-05-03"})
+    assert merge(TripSpec(), read, text, date(2026, 12, 31)).spec.start_date == start
+
+
+@pytest.mark.parametrize("guess", ["2000-05-03", "2024-05-03", "2026-05-03", "2027-05-03"])
+def test_a_date_without_a_year_is_its_next_time(guess):
+    read = Extraction(message_type="trip_info", updates={"start_date": guess})
+    message = "greece 5 days from may 3, 2000 euro"
+    assert merge(TripSpec(), read, message, date(2026, 12, 31)).spec.start_date == date(2027, 5, 3)
+
+
+def test_a_month_next_to_a_budget():
+    assert months_named(Message("greece in june, 2000 euro"), date(2026, 12, 31)) == {date(2027, 6, 1)}

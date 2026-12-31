@@ -10,7 +10,7 @@ from schemas.country import (
     normalize_nationality,
 )
 
-from schemas.trip import ALLOWED_CURRENCIES, CURRENCY_WORDS, Conflict, Extraction
+from schemas.trip import ALLOWED_CURRENCIES, CURRENCY_WORDS, Conflict, Extraction, RoomRequest
 
 
 NUMBER_WORDS = {
@@ -209,6 +209,8 @@ class Message:
             iter(re.findall(r"\w+", self.text)),
             ""
         )
+        # "whats good there", "wat can we do"
+        first = re.sub(r"^(what|where|how|who|when)s$", r"\1", "what" if first in ("wat", "wats", "wut") else first)
 
         return "?" in self.text or first in QUESTION_WORDS
 
@@ -386,7 +388,8 @@ _SELF_DESCRIPTION = re.compile(
     rf"\b(?:i am|i'm|we are|we're) "
     rf"(?:an? )?({_NATIONALITY_WORDS})"
     r"(?=$|[.,;!]| (?:citizens?|nationals?|passport holders?|"
-    r"and|but|visiting|travell?ing|going|planning|from|living)\b)",
+    r"and|n|but|visiting|travell?ing|going|planning|from|living|"
+    r"btw|by the way|so|because|cause|cuz|we|i|i'm|tho|though|too|lol)\b)",
     re.IGNORECASE,
 )
 
@@ -404,11 +407,17 @@ _CITIZENSHIP = re.compile(
 )
 
 
+def _with_apostrophes(text: str) -> str:
+    """"im egyptian" and "we r egyptian", as most people type them."""
+    text = re.sub(r"\bim (?=\w)", "i'm ", text.replace("’", "'"), flags=re.IGNORECASE)
+    return re.sub(r"\bwe r\b", "we are", text, flags=re.IGNORECASE)
+
+
 def answered_nationality(msg: Message) -> str | None:
     """The nationality in an answer to our question, such as "800 EUR, one room, Egyptian"."""
     codes = set()
 
-    for part in re.split(r"[,;.!\n]+| and ", msg.raw.replace("’", "'")):
+    for part in re.split(r"[,;.!\n]+| and ", _with_apostrophes(msg.raw)):
         name = re.sub(
             r"^(?:(?:i am|i'm|we are|we're|it's|from|an?|my nationality is|nationality:?) )+",
             "",
@@ -468,7 +477,7 @@ def nationality_mentioned(
         return True
 
     text = " ".join(
-        msg.raw.replace("’", "'").split()
+        _with_apostrophes(msg.raw).split()
     )
 
     if not text:
@@ -780,6 +789,86 @@ def answer_accommodation(extraction, msg: Message):
     })
 
 
+def stated_amount(msg: Message) -> float | None:
+    """The only sum of money in the message, such as "1500 euros" or "EUR 2k"."""
+    currencies = msg.mentioned_currencies()
+
+    if "?" in msg.raw or msg.has(*PER_NIGHT_PHRASES) or len(currencies) != 1:
+        return None
+
+    code = next(iter(currencies))
+    names = [code.lower(), *(w for w, c in CURRENCY_WORDS.items() if c == code)]
+    name = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    number = r"(\d+(?:\.\d+)?) ?(k\b)?"
+    amount_first = rf"(?<![\w.]){number} ?(?:{name})(?!\w)"
+    currency_first = rf"(?<!\w)(?:{name}) ?{number}"
+
+    found = [
+        float(m[1]) * (1000 if m[2] else 1)
+        for m in (
+            list(re.finditer(amount_first, msg.text))
+            or re.finditer(currency_first, msg.text)
+        )
+    ]
+
+    return found[0] if len(found) == 1 and found[0] > 0 else None
+
+
+_LODGING = "|".join(ACCOMMODATION_WORDS)
+
+LODGING_BUDGET = re.compile(
+    rf"\b(?:{_LODGING}) budget\b"
+    rf"|\b(?:budget )?(?:for|on) (?:the |a |an |my |our )?(?:{_LODGING})\b"
+)
+
+
+def is_lodging_amount(value: float, msg: Message) -> bool:
+    """Whether the amount is said about the hotel, not just next to it.
+
+    "1200 euros for the hotel" is, "1500 euros, 4-star hotels" is not.
+    """
+    if LODGING_BUDGET.search(msg.text):
+        return True
+
+    n = str(int(value) if float(value).is_integer() else value)
+    amount = rf"(?<![\w.])(?:{re.escape(n)}|{re.escape(f'{value / 1000:g}')} ?k)(?![\d.])"
+
+    return any(
+        re.search(amount, part) and re.search(rf"\b(?:{_LODGING})\b", part)
+        for part in re.split(r"[,;\n]|\.\s|\band\b", msg.text)
+    )
+
+
+def recover_budget(updates: dict, msg: Message) -> None:
+    """Put a lone amount under the right budget when the trip budget isn't known yet.
+
+    The model sometimes files "1500 euros, 4-star hotels" as a hotel budget,
+    or reports the currency and leaves the amount out.
+    """
+    if updates.get("budget_amount") is not None:
+        return
+
+    amount = updates.get("accommodation_budget_amount")
+    reported = amount is not None
+
+    if not reported:
+        amount = stated_amount(msg)
+
+    if amount is None:
+        return
+
+    lodging = is_lodging_amount(amount, msg)
+
+    if reported and not lodging:
+        del updates["accommodation_budget_amount"]
+
+    if not reported or not lodging:
+        updates["accommodation_budget_amount" if lodging else "budget_amount"] = amount
+
+        if not lodging and amount_is_per_person(amount, msg):
+            updates["budget_scope"] = "per_person"
+
+
 def amount_is_per_person(value: float, msg: Message) -> bool:
     """Whether "each" or "per person" is said about this very amount."""
     n = str(int(value) if float(value).is_integer() else value)
@@ -952,6 +1041,37 @@ def is_unsure(message: str) -> bool:
     ))
 
 
+ANY_HOTEL = r"\bany hotels?\b|\bno (?:hotel )?preferences?\b"
+
+# ways to say that a preference no longer matters
+NO_PREFERENCE = {
+    "hotel_stars": re.compile(
+        ANY_HOTEL
+        + r"|\bany (?:number of )?stars?\b|\bany star rating\b"
+        r"|\bstars? (?:do not|don't|doesn't|does not) matter\b"
+        r"|\b(?:do not|don't) (?:care|mind) about (?:the )?(?:hotel )?stars?\b"
+        r"|\bno star (?:preference|rating)\b"
+        r"|\b(?:forget|remove|drop|ignore) (?:about )?the (?:hotel )?stars?\b"
+    ),
+    "min_review_score": re.compile(
+        ANY_HOTEL
+        + r"|\bany (?:review|guest) (?:score|rating)s?\b"
+        r"|\b(?:reviews?|review scores?) (?:do not|don't|doesn't|does not) matter\b"
+        r"|\b(?:do not|don't) (?:care|mind) about (?:the )?(?:guest )?(?:reviews?|review scores?)\b"
+        r"|\b(?:forget|remove|drop|ignore) (?:about )?the (?:reviews?|review score)\b"
+    ),
+}
+
+
+def dropped_preferences(msg: Message) -> list[str]:
+    """Fields the traveller says no longer matter, such as "any hotel is fine"."""
+    if "?" in msg.raw:
+        return []
+
+    text = msg.text.replace("’", "'")
+    return [name for name, pattern in NO_PREFERENCE.items() if pattern.search(text)]
+
+
 def correct_message_type(
     model_type: str,
     message: str
@@ -991,6 +1111,9 @@ def correct_message_type(
         and len(text.split()) <= 3
     ):
         return "off_topic"
+
+    if model_type == "off_topic" and dropped_preferences(Message(message)):
+        return "trip_info"
 
     return model_type
 
@@ -1144,7 +1267,22 @@ _GROUP = re.compile(rf"\b(?:family|group|party) of (?P<count>{_COUNT})\b")
 
 _SPOUSE = r"my (?:wife|husband|partner|girlfriend|boyfriend|fiancée?|spouse)"
 
-_TWO_OF_US = re.compile(rf"\b(?:{_SPOUSE} and (?:me|i|myself)|(?:me|i|myself) and {_SPOUSE})\b")
+_FRIEND = r"(?:my|a|one) (?:best |close |good )?(?:friend|bff|colleague|coworker)"
+_RELATIVE = r"my (?:mom|mum|mother|dad|father|brother|sister|cousin)"
+_ONE_MORE = rf"(?:{_SPOUSE}|{_FRIEND}|{_RELATIVE})"
+_AND = r"(?:and|n|&|\+)"
+
+_TWO_OF_US = re.compile(
+    rf"\b(?:{_ONE_MORE} {_AND} (?:me|i|myself)|(?:me|i|myself) {_AND} {_ONE_MORE}"
+    rf"|(?:go|going|travel|travell?ing|trip|fly|flying)(?: to \w+(?: \w+)?)? with {_ONE_MORE}"
+    # "rome with my mom for a week", but not "staying with my friend for a week"
+    rf"|^(?!stay|liv|meet|dinner|lunch|drink)\w+(?: \w+)? with {_ONE_MORE}(?=,| (?:for|from|in|on|next)\b))\b"
+    # not "my friend's", "my friend and Ali", or what the two of them like or did before
+    rf"(?!'|(?: \w+)? {_AND} (?!(?:i|im|i'm|we|the|it|it's|its|for|with|from|our budget|my budget|budget|maybe|also)\b)"
+    r"| (?:both )?(?:love|like|enjoy|hate|prefer|went|visited|were|had|did|used)\b)"
+)
+
+_SEVERAL_MORE = {"friends", "parents", "brothers", "sisters", "cousins", "colleagues", "coworkers", "siblings"}
 
 _ONE_OF_US = re.compile(r"\b(?:just me|only me|by myself|on my own|solo|travell?ing alone)\b")
 
@@ -1247,10 +1385,12 @@ def stated_people(msg: Message) -> int | None:
     elif len(adults) > 1:
         return None
 
-    if not groups and not children and not msg.people_words & (CHILD_WORDS | {"friend", "friends", "parents"}):
-        if _TWO_OF_US.search(text):
+    if not groups and not children and not msg.people_words & (CHILD_WORDS | FAMILY_WORDS | _SEVERAL_MORE):
+        text = text.replace("’", "'")
+        others = {match[0].split()[-1] for match in re.finditer(rf"\b{_ONE_MORE}\b", text)}
+        if len(others) == 1 and _TWO_OF_US.search(text):
             groups.add(2)
-        elif _ONE_OF_US.search(text):
+        elif "friend" not in others and _ONE_OF_US.search(text):
             groups.add(1)
 
     return groups.pop() if len(groups) == 1 else None
@@ -1360,7 +1500,7 @@ def names_only_adults(people: int, msg: Message) -> bool:
 
     return (
         people == 1 or stated_adults(msg) == people
-        or (people == 2 and bool(re.search(rf"\b{_SPOUSE}\b|\bcouple\b", msg.text)))
+        or (people == 2 and bool(re.search(rf"\b(?:{_SPOUSE}|{_FRIEND}|couple)\b", msg.text)))
     )
 
 
@@ -1496,6 +1636,22 @@ def _one_room(msg: Message) -> bool:
     return counts == {1} or (not counts and msg.has("same room", "share a room", "sharing a room"))
 
 
+_ROOM_BY_ROOM = re.compile(
+    rf"(?<![\w.])(?P<first>{_COUNT}) (?:adults? |people |persons? |of us )?in (?:one|1|the first)(?: room)?,? (?:and )?"
+    rf"(?P<second>{_COUNT}) (?:adults? |people |persons? |of us )?in (?:the |an)?(?:other|second)\b"
+)
+
+
+def rooms_one_by_one(msg: Message) -> list[dict] | None:
+    """The rooms in "2 in one and 1 in the other", which the model often multiplies."""
+    match = _ROOM_BY_ROOM.search(_statements(msg))
+
+    if not match or msg.mentions_children() or not _room_counts(msg) <= {2}:
+        return None
+
+    return [{"adults": _number(match[side])} for side in ("first", "second")]
+
+
 def everyone_in_one_room(msg: Message) -> bool:
     """Stricter than for adults: a wrong guess here would put children in the wrong room."""
     if msg.has("each", "per room", "another", "other room", "second room", "more", "not") or re.search(
@@ -1574,6 +1730,27 @@ def only_amount(msg: Message) -> float | None:
     return amounts.pop() if len(amounts) == 1 else None
 
 
+# "1 March", "1 adult" and "2 in one" are no trip length
+_COUNTS_OTHERS = re.compile(
+    rf"(?:{'|'.join(f'{m}|{m[:3]}' for m in MONTH_NAMES)})\.? (?:the )?\d\d?(?:st|nd|rd|th)?\b|\b\d\d?(?:st|nd|rd|th)? (?:of )?(?:{'|'.join(f'{m}|{m[:3]}' for m in MONTH_NAMES)})\b"
+    rf"|(?<![\w.]){_COUNT} (?:\w+ )?(?:adults?|people|persons?|rooms?|of us|kids?|child(?:ren)?|friends?|stars?)\b"
+    rf"|(?<![\w.]){_COUNT} in (?:one|1|the|an)\b|\bin (?:one|1)\b"
+)
+_ONE_DAY = re.compile(r"\b(?:day ?trip|(?:one|1|a|single|same|the)[ -]day|just the day)\b")
+
+_HOTEL = rf"(?:{'|'.join(ACCOMMODATION_WORDS)})"
+_HOTEL_AMOUNT = re.compile(
+    rf"\b{_HOTEL} (?:(?:budget|is|max|maximum|up to|under|around|about|at most|no more than|of|for) )+"
+    r"(?:[a-z]{3} |[$€£] ?)?(?P<after>\d+(?:\.\d+)?)(?P<after_k> ?k)?\b"
+)
+
+
+def hotel_amount(msg: Message) -> float | None:
+    """The amount in "hotel max 900 euro"."""
+    found = [float(m["after"]) * (1000 if m["after_k"] else 1) for m in _HOTEL_AMOUNT.finditer(_statements(msg))]
+    return found[0] if len(found) == 1 else None
+
+
 def recover_stated(extraction, msg: Message):
     """Put back a trip length or group size that the model missed or changed."""
     updates, unclear = extraction.updates, list(extraction.unclear)
@@ -1610,10 +1787,30 @@ def recover_stated(extraction, msg: Message):
         disputes = [Conflict(field="num_days", options=[str(n) for n in sorted(days)])]
         extraction = extraction.model_copy(update={"conflicts": [*extraction.conflicts, *disputes]})
 
-    if updates.party_size is None and "party_size" not in disputed:
+    if not days and not vague:
+        rest = Message(_COUNTS_OTHERS.sub(" ", msg.text))
+        if updates.num_days and msg.mentions_number(updates.num_days) and not rest.mentions_number(updates.num_days):
+            changes["num_days"] = None
+
+        # moving the trip to "march 1" doesn't end it on that day
+        if updates.end_date and updates.end_date == updates.start_date and not _ONE_DAY.search(msg.text):
+            changes["end_date"] = None
+
+    if "party_size" not in disputed:
         people = stated_people(msg)
-        if people:
+        # "me and my mom" is 2, even when the model counts 3
+        if people and (updates.party_size is None or not msg.mentions_number(updates.party_size)):
             changes["party_size"] = people
+
+    rooms = rooms_one_by_one(msg)
+    if rooms:
+        changes["rooms"] = [RoomRequest(**room) for room in rooms]
+
+    if (
+        updates.budget_amount is not None and updates.accommodation_budget_amount is None
+        and hotel_amount(msg) == updates.budget_amount and not msg.has(*WHOLE_TRIP_PHRASES)
+    ):
+        changes.update(accommodation_budget_amount=updates.budget_amount, budget_amount=None)
 
     # "budget 1500 or 2000 EUR": the model may drop both, and with them the currency
     choice = re.search(r"(?<![\w.])(\d+k?) ?(?:or|/) ?(\d+k?)(?P<after> ?(?:[$€£¥]|[a-z]{3,}))?", msg.text)
@@ -1638,7 +1835,10 @@ def recover_stated(extraction, msg: Message):
         extraction = extraction.model_copy(update={"interests_add": interests})
 
     # "2k each" for four people isn't 8,000: the model sometimes multiplies
-    if updates.budget_amount is not None and not msg.mentions_amount(updates.budget_amount):
+    if (
+        updates.budget_amount is not None and "budget_amount" not in changes
+        and not msg.mentions_amount(updates.budget_amount)
+    ):
         amount = only_amount(msg)
         if amount is not None:
             changes["budget_amount"] = amount
@@ -1728,7 +1928,7 @@ CITY_COUNTRIES = {
 }
 
 
-def country_as_region(extraction):
+def country_as_region(extraction, msg: Message):
     """The model sometimes reports "Switzerland" as the city."""
     updates = extraction.updates
     region = (updates.region or "").strip()
@@ -1738,7 +1938,10 @@ def country_as_region(extraction):
 
     try:
         country = normalize_country(region)
-        if updates.country and normalize_country(updates.country) != country:
+        if updates.country and normalize_country(updates.country) != country and (
+            # "Atlanta, Georgia" is in the United States; "taiwan" is what they asked for
+            country == "Georgia" or not msg.contains(region.lower()) or msg.contains(updates.country.lower())
+        ):
             return extraction
     except ValueError:
         return extraction
@@ -1789,7 +1992,7 @@ def tidy_extraction(
     )
 
     if tidied.message_type not in ("off_topic", "non_english"):
-        tidied = recover_stated(country_as_region(tidied), msg)
+        tidied = recover_stated(country_as_region(tidied, msg), msg)
 
     if pending == "accommodation_budget_amount":
         tidied = answer_accommodation(tidied, msg)

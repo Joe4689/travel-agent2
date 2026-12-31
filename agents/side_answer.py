@@ -16,7 +16,7 @@ SYSTEM = (
     "money; live prices are checked later. Don't offer to look anything up or do anything "
     "else. Never name a specific hotel; real hotels come from a live search. If they ask where "
     "to go, suggest two or three places that fit what they said. Never send them to other "
-    "websites. If you're not sure, say so briefly. If the question has nothing to do with "
+    "websites. Write only the answer, speaking to them as \"you\", never your thinking. If you're not sure, say so briefly. If the question has nothing to do with "
     "travel, answer only: OFF TOPIC"
 )
 SAFE_FALLBACK = "I'll check live prices and details when I build your plan."
@@ -57,7 +57,7 @@ def safe(answer: str) -> str | None:
     answer = first_sentences(answer)
     if not answer:
         return None
-    if "off topic" in answer.lower():
+    if re.search(r"off topic|nothing to do with travel", answer, re.IGNORECASE):
         return TRIPS_ONLY
     kept = [s for s in re.split(r"(?<=[.!?])\s+", answer) if not OTHER_SITES.search(s)]
     if not kept:
@@ -105,8 +105,33 @@ def known_trip(spec: TripSpec | None) -> str:
     return "; ".join(f"{name.replace('_', ' ')}: {value}" for name, value in known.items())
 
 
+def own_question(question: str, message: str) -> str:
+    """The question as the model rewrote it, or the message itself if the model added something."""
+    said = message.lower()
+    added = [w for w in re.findall(r"[^\W\d_]{4,}", question.lower()) if w[:4] not in said]
+    return message[:300] if added and set(added) - {"what", "there", "good", "does", "have"} else question
+
+
+# "I need to check if the user is asking about Rome": the model's notes to itself
+THINKING = re.compile(
+    r"\bthe (?:user|travell?er)(?:'s)?\b|^(?:okay, |so, |hmm, )?(?:i need to|let me|let's see|first, i)\b", re.IGNORECASE
+)
+
+
+async def write_answer(llm: StructuredLLM, messages: list[dict[str, str]]) -> str | None:
+    """The model's answer, asked a second time when it wrote down its thinking instead."""
+    for _ in range(2):
+        answer = read_answer(await llm.chat_structured(messages, SCHEMA, max_tokens=MAX_TOKENS))
+        if not answer or not THINKING.search(answer):
+            return answer
+        messages = [*messages, {
+            "role": "system", "content": "Write only the final answer, speaking to the traveller as \"you\"."}]
+    return None
+
+
 async def answer_side_question(
-    llm: StructuredLLM, question: str, spec: TripSpec | None = None, earlier: str | None = None
+    llm: StructuredLLM, question: str, spec: TripSpec | None = None, earlier: str | None = None,
+    about_me: str | None = None,
 ) -> str | None:
     """`earlier` is the traveller's previous message: "somewhere in Europe" may be only there."""
     if ASKS_PRICE.search(question):
@@ -118,15 +143,18 @@ async def answer_side_question(
     messages = [{"role": "system", "content": SYSTEM}]
     trip = known_trip(spec)
     context = [f"My trip so far - {trip}"] if trip else []
+    if about_me:
+        context.append(f"My tastes, for your suggestions - {about_me}")
     if earlier:
         context.append(f"I said before: {earlier[:300]}")
+    if spec is not None and (place := spec.region or spec.country):
+        context.append(f"My next question is about {place}, also when I say \"there\".")
     if context:
         messages.append({"role": "user", "content": "\n".join(context)})
     messages.append({"role": "user", "content": question})
     try:
-        raw = await llm.chat_structured(messages, SCHEMA, max_tokens=MAX_TOKENS)
+        answer = await write_answer(llm, messages)
     except LLMClientError as exc:
         logger.warning("side answer failed: %s", exc)
         return None
-    answer = read_answer(raw)
     return safe(answer) if answer else None

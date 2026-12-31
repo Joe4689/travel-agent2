@@ -51,6 +51,8 @@ The **Itinerary** page creates a day-by-day plan with `POST /plan` for a confirm
 
 The **Booking** page books the selected stay through the backend's `/bookings` endpoints, in test mode only: the backend refuses any LiteAPI key that isn't a sandbox key, and the frontend refuses any answer that isn't marked as a test. No room is reserved and nobody is charged. The traveler first checks the current price and terms, then enters the guests and accepts the total. A booking stays with its hotel while the traveler looks at or books another one. When no clear answer arrives, the page asks the backend whether the booking went through instead of sending it again. **My bookings** lists the bookings of the logged-in traveler, also from earlier trips, and can cancel them. Guest names and emails are never stored in the browser.
 
+Long-Term Memory works in the planner's chat: the bot says what it remembers, answers questions about it and deletes it on "forget my data". The website has no page for it yet.
+
 Account settings and saved trips are not available yet.
 
 ## Photography

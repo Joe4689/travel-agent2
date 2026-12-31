@@ -11,6 +11,7 @@ from agents.dates import (
     PERIODS,
     month_without_day,
     months_named,
+    typed_year,
     moved_to,
     names_a_full_date,
     next_christmas,
@@ -41,6 +42,7 @@ from agents.grounding import (
     children_left_out,
     contradicts_ages,
     date_mentioned,
+    dropped_preferences,
     either_or,
     everyone_in_one_room,
     interest_mentioned,
@@ -50,6 +52,7 @@ from agents.grounding import (
     only_asks_about_place,
     only_children_counted,
     question_mentioned,
+    recover_budget,
     rooms_grounded,
     simple_rooms,
     stated_adults,
@@ -57,6 +60,7 @@ from agents.grounding import (
     stated_days,
 )
 
+from core.metrics import DROPPED
 from schemas.country import normalize_country
 from schemas.trip import (
     Extraction,
@@ -599,6 +603,15 @@ def merge(
         exclude_none=True
     )
 
+    # when we just asked for the hotel budget, a bare amount already answers that
+    if (
+        spec.budget_amount is None
+        and extraction.message_type == "trip_info"
+        and pending != "accommodation_budget_amount"
+        and not any("budget" in c.field for c in extraction.conflicts)
+    ):
+        recover_budget(updates, msg)
+
     no_more_children = msg.says_no_children and notes.kids
     ages_before = notes.child_ages
     kids_before = notes.kids
@@ -768,6 +781,13 @@ def merge(
         if name in new.from_memory:
             new.from_memory.remove(name)
 
+    # "any hotel is fine" clears a remembered or earlier wish
+    for name in dropped_preferences(msg):
+        if name not in updates and getattr(new, name) is not None:
+            setattr(new, name, None)
+            if name in new.from_memory:
+                new.from_memory.remove(name)
+
     # a new country without a city leaves the old city behind: Rome isn't in Spain
     if spec.country and new.country != spec.country and "region" not in updates:
         new.region = None
@@ -856,6 +876,8 @@ def merge(
         )
 
     if result.dropped:
+        for item in result.dropped:
+            DROPPED.labels(item.split("=")[0]).inc()
         # names only: the values are personal
         logger.info(
             "dropped values the user did not say: %s",
@@ -875,18 +897,18 @@ def _next_time_if_no_year(
 ) -> date:
 
     # "June 10" said in November means next June
-    if value >= today or re.search(
-        r"\b20\d\d\b",
-        msg.text
-    ):
+    if value >= today or typed_year(msg.text, today):
         return value
 
-    try:
-        return value.replace(year=value.year + 1)
+    # the model may be several years behind
+    for year in range(today.year, today.year + 9):
+        try:
+            if value.replace(year=year) >= today:
+                return value.replace(year=year)
+        except ValueError:
+            continue  # 29 February
 
-    except ValueError:
-        # 29 February
-        return value
+    return value
 
 
 def _read_date(

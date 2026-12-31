@@ -15,6 +15,7 @@ from services.auth_service import AuthService
 LOGIN_COOKIE = "travel_login"
 LOG_IN_FIRST = "Please log in to continue."
 MINUTE = 60
+MEMORY_LIMIT_PER_MINUTE = 60
 DAY = 24 * 3600
 MAX_TRACKED_CLIENTS = 10_000
 
@@ -91,6 +92,13 @@ def limit_booking(request: Request) -> None:
     settings = _settings(request)
     request.app.state.rate_limiter.check(
         "booking", _client_address(request), [(settings.booking_limit_per_minute, MINUTE)]
+    )
+
+
+def limit_memory(request: Request) -> None:
+    # only touches our own database, so it needs no setting of its own
+    request.app.state.rate_limiter.check(
+        "memory", _client_address(request), [(MEMORY_LIMIT_PER_MINUTE, MINUTE)]
     )
 
 

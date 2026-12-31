@@ -9,6 +9,7 @@ from typing import Any, Protocol, get_args
 from pydantic import ValidationError
 
 from core.exceptions import LLMClientError
+from core.metrics import BAD_JSON
 from schemas.trip import Conflict, Extraction, FieldName, Interest, TripSpec, Updates
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ def prompt_schema() -> str:
 PROMPT_SCHEMA = prompt_schema()
 
 MESSAGE_TYPES = get_args(Extraction.model_fields["message_type"].annotation)
-NESTED_BY_MISTAKE = ("interests_add", "interests_remove", "unclear", "conflicts", "side_question")
+NESTED_BY_MISTAKE = ("interests_add", "interests_remove", "unclear", "conflicts", "side_question", "memory", "about_me")
 NUMBER_FIELDS = (
     "num_days", "budget_amount", "accommodation_budget_amount",
     "party_size", "hotel_stars", "min_review_score",
@@ -193,8 +194,13 @@ def parse_extraction(raw: str) -> Extraction:
             dropped.append(f"side_question={side_question!r}")
         side_question = None
 
+    memory = data.get("memory")
+    if memory not in ("ask", "forget"):
+        memory = None
+    about_me = _items(data, "about_me", lambda i: isinstance(i, str) and i.strip(), dropped)
+
     message_type = data.get("message_type")
-    if message_type not in MESSAGE_TYPES and (kept_updates or side_question):
+    if message_type not in MESSAGE_TYPES and (kept_updates or side_question or memory or about_me):
         # e.g. "side_question"; the prompt says a message with trip details or a
         # travel question is trip_info
         dropped.append(f"message_type={message_type!r}")
@@ -208,6 +214,8 @@ def parse_extraction(raw: str) -> Extraction:
         unclear=_items(data, "unclear", lambda f: f in get_args(FieldName), dropped),
         conflicts=_items(data, "conflicts", _is_conflict, dropped),
         side_question=side_question,
+        memory=memory,
+        about_me=about_me,
     )
     if dropped:
         # names only: the values are personal
@@ -238,6 +246,7 @@ async def extract(
         try:
             return parse_extraction(raw)
         except ValueError as exc:  # broken JSON or a ValidationError
+            BAD_JSON.inc()
             logger.warning("invalid extraction (attempt %d): %s", attempt, type(exc).__name__)
             messages = messages + [
                 {"role": "assistant", "content": raw},

@@ -455,6 +455,13 @@ def change_note(
         new = getattr(after, name)
 
         if (
+            name in ("hotel_stars", "min_review_score")
+            and old is not None
+            and new is None
+        ):
+            changes.append(f"{label(name)} {show_value(old)} -> any")
+
+        if (
             old is not None
             and new is not None
             and old != new

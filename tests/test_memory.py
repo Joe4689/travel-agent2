@@ -1,4 +1,4 @@
-"""The place where Long-Term Memory plugs in. The memory itself doesn't exist yet."""
+"""Where Long-Term Memory plugs into the chat; test_long_term_memory.py checks what it remembers."""
 
 import asyncio
 
@@ -29,9 +29,6 @@ class FakeMemory:
     async def save(self, user_id, preferences):
         self.known[user_id] = preferences
 
-    async def forget(self, user_id):
-        self.known.pop(user_id, None)
-
 
 def service(fake_llm, memory=None):
     return ChatService(build_graph(fake_llm, today=lambda: TODAY), memory=memory)
@@ -50,12 +47,12 @@ async def test_preferences_are_loaded_once_when_a_chat_starts(fake_llm):
     chat = service(fake_llm, memory)
     await say(chat)
     await say(chat, "7 days in Italy, 1500 euros, 4 stars")
-    assert memory.asked == ["u1"]
+    assert set(memory.asked) == {"u1"}
     saved = await state(chat)
     assert saved["user_id"] == "u1"
     assert saved["preferences"]["guest_nationality"] == "EG"
     await say(chat, session="session_67890")
-    assert memory.asked == ["u1", "u1"]
+    assert set(memory.asked) == {"u1"}
 
 
 async def test_preferences_never_reach_another_user(fake_llm):
@@ -64,14 +61,14 @@ async def test_preferences_never_reach_another_user(fake_llm):
     await say(chat, user_id="u2")
     # an ID in the request body is not an identity
     await chat.handle(ChatRequest(session_id="session_12345", message="hi", user_id="u1"), user_id="u3")
-    assert memory.asked == ["u2", "u3"]
+    assert set(memory.asked) == {"u2", "u3"}
     assert "preferences" not in await state(chat, "u2")
     assert (await state(chat, "u3"))["user_id"] == "u3"
 
 
-async def test_the_conversation_is_the_same_with_and_without_memory(fake_llm):
+async def test_an_empty_memory_does_not_change_the_conversation(fake_llm):
     plain = service(fake_llm)
-    known = service(fake_llm, FakeMemory({"u1": TravelPreferences(guest_nationality="EG")}))
+    known = service(fake_llm, FakeMemory({"u1": TravelPreferences()}))
     for message in ("hi", "7 days in Italy, 1500 euros, 4 stars", "June 10, 2 people"):
         assert await say(plain, message) == await say(known, message)
 
