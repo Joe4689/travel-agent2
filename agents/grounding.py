@@ -42,6 +42,19 @@ CHILD_WORDS = {
 
 FAMILY_WORDS = {"family", "families"}
 
+_CHILD = rf"(?:{'|'.join(sorted(CHILD_WORDS, key=len, reverse=True))})"
+
+# "no children under 5", "no other kids" and "no kids club" don't say that no children come,
+# so only an end or one of these words may follow
+NO_CHILDREN = re.compile(
+    r"\b(?:no|without|zero|0|(?:don't|do not|dont) (?:have|bring)|haven't got|not (?:bringing|taking|with|any))"
+    rf"(?: (?:any|the|our|my|small|young|little))* {_CHILD}\b(?:,? (?:or|and|nor) (?:no )?{_CHILD}\b)*"
+    r"(?=\s*(?:$|[.,;:!?)–—-]|(?:with|and|or|in|on|for|at|this|coming|travell?ing|joining|so|just|only|here|but|"
+    r"please|one|two|three|\d+|we|to|going|is|are)\b))"
+    rf"|(?:\bthe |\bour |\bmy )?\b{_CHILD} (?:are not|aren't|won't be|not) (?:coming|joining|travell?ing)\b"
+    r"|\b(?:child|kid)-?free\b"
+)
+
 ROOM_WORDS = {"room", "rooms"}
 
 
@@ -74,13 +87,6 @@ REVIEW_WORDS = (
     "review", "rating", "rated", "score"
 )
 
-
-RELATIVE_DATE_WORDS = {
-    "today", "tomorrow", "next", "christmas", "easter"
-}
-
-# "this weekend" says when, but "for a week" and "a weekend in Paris" only say how long
-RELATIVE_WEEK = re.compile(r"\b(?:this|coming|in an?|in \w+) (?:week|weekend)s?\b")
 
 # "10 days", "7 to 10 days" and "10 people" are not the 10th of a month
 NOT_A_DAY = re.compile(
@@ -188,7 +194,15 @@ class Message:
 
         self.raw_words = re.findall(r"[\w]+", text)
 
+        # the words without "no children", which mentions them only to rule them out
+        plain = self.text.replace("’", "'")
+        self.people_words = set(re.findall(r"\w+", NO_CHILDREN.sub(" ", plain)))
+        self.says_no_children = bool(NO_CHILDREN.search(plain)) and not self.mentions_children()
+
         self._currencies: set[str] | None = None
+
+    def mentions_children(self) -> bool:
+        return bool(self.people_words & CHILD_WORDS)
 
     def is_question(self) -> bool:
         first = next(
@@ -413,7 +427,35 @@ def answered_nationality(msg: Message) -> str | None:
     return codes.pop() if len(codes) == 1 else None
 
 
-def nationality_mentioned(value: str, msg: Message, asked: bool = False) -> bool:
+_FOOD = re.compile(rf"\b(?:{'|'.join(sorted(INTEREST_WORDS['food']))}|cuisines|sushi)\b", re.IGNORECASE)
+
+
+def _listed_nationality(text: str, destination_known: bool) -> str | None:
+    """The nationality in "Rome, 4 adults, 4000 EUR, Egyptian", as a detail of its own.
+
+    Without a destination, "Egyptian" could be about where to go, unless "nationality" follows.
+    """
+    # "Italian, French and sushi restaurants" lists something else
+    if "?" in text or len(re.findall(rf"\b(?:{_NATIONALITY_WORDS})\b", text, re.IGNORECASE)) != 1:
+        return None
+
+    before = ""
+
+    for part in re.split(r"[,;]|[.!](?: |$)", text):
+        name, said_so = re.subn(r" (?:nationality|citizens?|nationals?|passports?)$", "", part.strip().casefold())
+
+        if name in NATIONALITY_ALIASES:
+            certain = said_so or (destination_known and not _FOOD.search(before))
+            return NATIONALITY_ALIASES[name] if certain else None
+
+        before = part
+
+    return None
+
+
+def nationality_mentioned(
+    value: str, msg: Message, asked: bool = False, destination_known: bool = False
+) -> bool:
     """Match a stated nationality independently of destination and currency."""
 
     try:
@@ -445,6 +487,9 @@ def nationality_mentioned(value: str, msg: Message, asked: bool = False) -> bool
 
     if answer in NATIONALITY_ALIASES:
         return NATIONALITY_ALIASES[answer] == expected
+
+    if _listed_nationality(text, destination_known) == expected:
+        return True
 
     # Avoid choosing between multiple nationalities
     if re.search(
@@ -541,9 +586,7 @@ def _is_range(first: str, last: str, before: str) -> bool:
 
 
 def date_mentioned(value: date, msg: Message) -> bool:
-    if msg.words & RELATIVE_DATE_WORDS or RELATIVE_WEEK.search(msg.text):
-        return True
-
+    """Whether the day is written in the message; agents/dates.py reads "next Friday"."""
     named = {
         i
         for i, name in enumerate(MONTH_NAMES, start=1)
@@ -578,11 +621,12 @@ def is_grounded(
     msg: Message,
     region_kept: bool = False,
     pending: str | None = None,
-    asked: Sequence[str] = ()
+    asked: Sequence[str] = (),
+    destination_known: bool = False
 ) -> bool:
 
     if field == "guest_nationality":
-        return nationality_mentioned(value, msg, "guest_nationality" in asked)
+        return nationality_mentioned(value, msg, "guest_nationality" in asked, destination_known or region_kept)
 
     if field == "country":
         try:
@@ -602,7 +646,7 @@ def is_grounded(
     if field == "party_size":
         return (
             msg.mentions_number(value)
-            or bool(msg.words & PEOPLE_WORDS)
+            or bool(msg.people_words & PEOPLE_WORDS)
         )
 
     if field == "num_days":
@@ -750,6 +794,46 @@ def amount_is_per_person(value: float, msg: Message) -> bool:
     ))
 
 
+_TOTAL_ANSWERS = (
+    *TOTAL_PHRASES, "together", "all of us", "both of us", "everyone", "everybody",
+)
+
+# clear even next to a number: "for all 4 of us"
+_GROUP_TOTAL = re.compile(
+    rf"\bfor (?:all|the) (?:(?:\d+|\w+) )?(?:of us|people|persons|travell?ers)\b"
+    r"|\b(?:the|our|whole) (?:whole )?(?:group|family|party|trip)\b"
+)
+_PER_PERSON = re.compile(r"\b(?:per (?:person|head|adult|guest|travell?er)|pp|a head|apiece|(?:for )?(?:one|a) person)\b")
+
+
+def answered_scope(msg: Message) -> str | None:
+    """The answer to "in total or per person?", but not "2 adults each" about something else."""
+    text = re.sub(
+        r"\bnot (?:in |the |for )?(?:total|per person|each|per head)\b", " ", _statements(msg)
+    )
+    said = Message(text)
+
+    if said.has(*ACCOMMODATION_WORDS):
+        return None
+
+    if _PER_PERSON.search(said.text):
+        return None if said.has(*TOTAL_PHRASES) else "per_person"
+
+    if _GROUP_TOTAL.search(said.text):
+        return "total"
+
+    # with numbers or rooms, "each" and "in total" can be about those
+    if re.search(r"\d", text) or said.words & (ROOM_WORDS | set(NUMBER_WORDS) - {"one", "both"}):
+        return None
+
+    per_person, total = said.has("each"), said.has(*_TOTAL_ANSWERS)
+
+    if per_person == total:
+        return None
+
+    return "per_person" if per_person else "total"
+
+
 # --- Room validation ---------------------------------------------------------
 
 
@@ -769,7 +853,7 @@ def rooms_grounded(
 
         if not (
             msg.mentions_number(room["adults"])
-            or msg.words & PEOPLE_WORDS
+            or msg.people_words & PEOPLE_WORDS
         ):
             return False
 
@@ -790,7 +874,7 @@ def children_left_out(
     if any(
         r.get("children_ages")
         for r in rooms
-    ):
+    ) or msg.says_no_children:
         return False
 
     family = (
@@ -798,7 +882,7 @@ def children_left_out(
         and not msg.words & {"adult", "adults"}
     )
 
-    return family or bool(msg.words & CHILD_WORDS)
+    return family or msg.mentions_children()
 
 
 def interest_mentioned(
@@ -859,6 +943,9 @@ NO_STARTS = {
 }
 
 
+_POLITE = {"please", "thanks", "thank", "you"}
+
+
 def is_unsure(message: str) -> bool:
     return bool(UNSURE.fullmatch(
         " ".join(re.findall(r"[\w']+", message.lower().replace("’", "'")))
@@ -884,6 +971,13 @@ def correct_message_type(
 
     if text in NO_REPLIES or NOT_RIGHT.fullmatch(text):
         return "no"
+
+    lowered = " ".join(message.lower().replace("’", "'").split())
+
+    # the "no" of "No children." is about the children, not about our question
+    if no_children := NO_CHILDREN.match(lowered):
+        rest = re.findall(r"\w+", lowered[no_children.end():])
+        return "trip_info" if set(rest) <= _POLITE else model_type
 
     if (
         text.split(" ")[0] in NO_STARTS
@@ -928,7 +1022,7 @@ UNCLEAR_HINTS = {
         "summer", "winter", "spring", "autumn",
         "fall", "soon", "next", "holiday", "holidays",
         "christmas", "easter", "weekend", "month",
-        "year", "decamber"
+        "year", "decamber", "tomorrow"
     },
 
     "num_days": {
@@ -1148,12 +1242,12 @@ def stated_people(msg: Message) -> int | None:
 
     if len(adults) == 1:
         # "2 adults and our kids" leaves the number of children open
-        if children or not msg.words & CHILD_WORDS:
+        if children or not msg.mentions_children():
             groups.add(adults[0] + sum(children))
     elif len(adults) > 1:
         return None
 
-    if not groups and not children and not msg.words & (CHILD_WORDS | {"friend", "friends", "parents"}):
+    if not groups and not children and not msg.people_words & (CHILD_WORDS | {"friend", "friends", "parents"}):
         if _TWO_OF_US.search(text):
             groups.add(2)
         elif _ONE_OF_US.search(text):
@@ -1162,18 +1256,265 @@ def stated_people(msg: Message) -> int | None:
     return groups.pop() if len(groups) == 1 else None
 
 
+def stated_adults(msg: Message) -> int | None:
+    counts = [
+        _number(match["count"]) for match in _PEOPLE.finditer(_statements(msg))
+        if match["who"].startswith("adult") and not match["range"]
+    ]
+    return counts[0] if len(counts) == 1 else None
+
+
+# --- Children's ages ----------------------------------------------------------
+
+
+_AGE = rf"(?:{'|'.join(w for w in NUMBER_WORDS if w not in ('solo', 'alone', 'couple', 'pair', 'both'))}|\d{{1,2}})"
+
+_CHILD_AGES = re.compile(
+    # "5 and 7 years old", "a 5-year-old"
+    rf"(?<![\w.])(?P<old>{_AGE}(?:(?:, and |, | and | & ){_AGE})*)(?: |-)?(?:(?:years?|yrs?)(?: |-)olds?|yo)\b"
+    r"(?! (?:hotel|building|house|property))"
+    r"|(?<![\w.])(?P<months>\d{1,2}|a few)(?: |-)months?(?: |-)old\b"
+    # "aged 5 and 7", "ages: 5, 7", "the kids are 5 and 7", "two kids (5 and 7)"
+    rf"|(?:\b(?:aged?|ages)(?: of| is| are)?:? |\b{_CHILD} (?:are |is |\())(?={_AGE}\b)"
+)
+
+_NEXT_AGE = re.compile(rf"(?P<by>, and |, | and | & )(?P<age>{_AGE})(?!\w|\.\d)")
+_AGE_RANGE = re.compile(rf" ?(?:to|or|-|–) ?{_AGE}\b")
+# "7 days", "10 June" and "2 adults" count something else
+_NOT_AN_AGE = re.compile(
+    rf"(?: |-)?(?:{NOT_MONEY}|months?|hours?|pax|friends?|guests?|rooms?|k|eur|usd|gbp|egp|euros?|dollars?|"
+    rf"(?:of )?(?:{'|'.join([*MONTH_NAMES, *(m[:3] for m in MONTH_NAMES)])}))\b|[/:]\d"
+)
+_AGE_ENDS = re.compile(r"\s*(?:$|[.,;!?)&]|(?:and|years?|yrs?|yo)\b)")
+
+
+def _listed_ages(text: str) -> tuple[list[int], int] | None:
+    """The ages at the start of the text and where they end, or None when that isn't clear."""
+    length = len(text)
+    first = re.match(_AGE, text)
+    text = text[first.end():]
+
+    if re.match(r" months?\b", text):
+        return [0], length - len(text)
+    if _NOT_AN_AGE.match(text) or _AGE_RANGE.match(text):
+        return None
+
+    ages = [_number(first[0])]
+
+    while match := _NEXT_AGE.match(text):
+        rest = text[match.end():]
+
+        if _NOT_AN_AGE.match(rest):
+            break
+        if not _AGE_ENDS.match(rest):
+            if match["age"] == "one":
+                break  # "aged 5 and 7, one double room"
+            if match["by"] != " and ":
+                return None
+
+        ages.append(_number(match["age"]))
+        text = rest
+
+        if _AGE_RANGE.match(text):
+            return None
+
+    return ages, length - len(text)
+
+
+def _stated_child_count(msg: Message) -> int | None:
+    counts = [
+        _number(match["count"])
+        for match in _PEOPLE.finditer(NO_CHILDREN.sub(" ", _statements(msg)))
+        if re.match(_CHILD, match["who"])
+    ]
+    return sum(counts) if counts else None
+
+
+_NOT_JOINING = re.compile(
+    rf"\bleav\w+ (?:(?!with\b)\w+ ){{0,3}}{_CHILD}\b|\bhome\b|\bwithout\b|\blast\b|"
+    # "one child seat"
+    rf"\b{_CHILD}(?:'s?)?[ -](?:beds?|cots?|seats?|menus?|meals?|clubs?|tickets?|pools?|friendly)\b|"
+    r"\b(?:each|per room|other)\b|\b(?:not|won't|aren't|isn't) (?:be )?(?:com|join|travel)"
+)
+
+
+def only_children_counted(msg: Message) -> int | None:
+    """How many children the message states, when it counts nobody else: "one kid aged 5"."""
+    text = re.sub(r"\bper (?:person|head|adult)\b", " ", NO_CHILDREN.sub(" ", _statements(msg)))
+    others = set(re.findall(r"\w+", text)) & (PEOPLE_WORDS - CHILD_WORDS | {"us", "pax", "guests"})
+
+    if others or any(m["range"] for m in _PEOPLE.finditer(text)):
+        return None
+
+    return _stated_child_count(msg)
+
+
+def children_join(msg: Message) -> bool:
+    return not _NOT_JOINING.search(_statements(msg).replace("’", "'"))
+
+
+def names_only_adults(people: int, msg: Message) -> bool:
+    """Whether the whole group is known to be adults: "2 adults", "my wife and me", "just me"."""
+    if msg.mentions_children() or msg.words & FAMILY_WORDS:
+        return False
+
+    return (
+        people == 1 or stated_adults(msg) == people
+        or (people == 2 and bool(re.search(rf"\b{_SPOUSE}\b|\bcouple\b", msg.text)))
+    )
+
+
+def stated_child_ages(msg: Message) -> list[int]:
+    """Every child's age, or nothing when the message leaves one of them open."""
+    text = NO_CHILDREN.sub(" ", _statements(msg))
+    ages, read_to = [], 0
+
+    for match in _CHILD_AGES.finditer(text):
+        if match.start() < read_to:
+            continue  # "the kids are 5 and 7 years old" fits two patterns
+
+        if match["months"]:
+            ages.append(0)
+            continue
+
+        # "two 5-year-olds"
+        if match["old"] and re.search(rf"(?<![\w.]){_COUNT} $", text[:match.start()]):
+            return []
+
+        if match["old"]:
+            ages += [_number(age) for age in re.findall(rf"\b{_AGE}\b", match["old"])]
+            continue
+
+        listed = _listed_ages(text[match.end():])
+        if listed is None:
+            return []
+        ages += listed[0]
+        read_to = match.end() + listed[1]
+
+    # "we are aged 30 and 35"
+    if not ages or max(ages) > 17 or re.search(rf"\b(?:no|without) (?:\w+ )?{_CHILD}\b", msg.text):
+        return []
+
+    if not msg.mentions_children() and not re.search(r"\d(?: |-)?(?:years?|yrs?|months?|yo)\b", text):
+        return []
+
+    count = _stated_child_count(msg)
+
+    if len(ages) == 1 and count and msg.has("both", "all aged"):
+        ages *= count
+
+    return ages if count in (None, len(ages)) else []
+
+
+# ages said without a word for children, once we know that some are coming
+_THEIR_AGES = r"(?:they(?: are|'re)|(?:their |the )?ages?(?: are| is)?:?|aged)"
+_AGES_OF_THEM = re.compile(rf"\b{_THEIR_AGES} (?={_AGE}\b)")
+_AGE_OF_ONE = re.compile(
+    rf"\b(?:he|she|(?:the )?one(?: {_CHILD})?|the (?:other|older|younger|oldest|youngest|first|second)"
+    rf"(?: one| {_CHILD})?)(?:'s| is) (?P<age>{_AGE})(?!\w)"
+)
+_ONLY_AGES = re.compile(
+    rf"(?P<their>{_THEIR_AGES} )?(?P<ages>{_AGE}(?:(?:, and |, | and | & ){_AGE})*)(?: years?(?:[ -]olds?)?| yo)?"
+)
+
+
+def ages_of_them(msg: Message) -> list[int]:
+    """The ages in "they are 5 and 7" and "one is 5 and the other is 7"."""
+    text = _statements(msg).replace("’", "'")
+    ages = []
+
+    if match := _AGES_OF_THEM.search(text):
+        listed = _listed_ages(text[match.end():])
+        rest = text[match.end() + listed[1]:] if listed else ""
+        # not "they are 2 and 3 star hotels"
+        if listed and _AGE_ENDS.match(rest) and not re.match(rf" (?:and|&) {_AGE}\b", rest):
+            ages = listed[0]
+    else:
+        for match in _AGE_OF_ONE.finditer(text):
+            rest = text[match.end():]
+            if _NOT_AN_AGE.match(rest) or not _AGE_ENDS.match(rest):
+                return []
+            ages.append(_number(match["age"]))
+
+    return ages if ages and max(ages) <= 17 else []
+
+
+def ages_before_rooms(msg: Message) -> list[int]:
+    """The ages in "5 and 7, one room"."""
+    text = " ".join(msg.text.split())
+
+    if not msg.words & ROOM_WORDS or not re.match(rf"{_AGE}\b", text):
+        return []
+
+    listed = _listed_ages(text)
+    clear = listed and len(listed[0]) > 1 and max(listed[0]) <= 17 and _AGE_ENDS.match(text[listed[1]:])
+    return listed[0] if clear else []
+
+
+def only_ages(msg: Message) -> tuple[list[int], bool]:
+    """The ages in a message that has nothing else, and whether it says that they are ages."""
+    match = _ONLY_AGES.fullmatch(" ".join(msg.text.replace("’", "'").split()).strip(" .!"))
+
+    if not match:
+        return [], False
+
+    ages = [_number(age) for age in re.findall(rf"\b{_AGE}\b", match["ages"])]
+    return (ages, bool(match["their"])) if max(ages) <= 17 else ([], False)
+
+
+def adds_a_child(msg: Message) -> bool:
+    return bool(re.search(
+        rf"\b(?:another|one more|(?:also|plus) (?:a|an|my|our)) (?:\w+ )?{_CHILD}\b", msg.text
+    ))
+
+
+def brings_children(msg: Message) -> bool:
+    """Whether children travel along, and the message doesn't only ask about them."""
+    return msg.mentions_children() and (not msg.is_question() or _stated_child_count(msg) is not None)
+
+
+def contradicts_ages(ages: list[int], msg: Message) -> bool:
+    """Whether the message now says another number of children than we have ages for."""
+    if msg.words & ROOM_WORDS:
+        return False  # "one child in each" counts the children of a room
+
+    return _stated_child_count(msg) not in (None, len(ages))
+
+
+# --- Simple room plans --------------------------------------------------------
+
+
+def _room_counts(msg: Message) -> set[int]:
+    return {
+        _number(count)
+        for count in re.findall(rf"(?<![\w.])({_COUNT}) (?:\w+ )?rooms?\b", _statements(msg))
+    }
+
+
+def _one_room(msg: Message) -> bool:
+    counts = _room_counts(msg)
+    return counts == {1} or (not counts and msg.has("same room", "share a room", "sharing a room"))
+
+
+def everyone_in_one_room(msg: Message) -> bool:
+    """Stricter than for adults: a wrong guess here would put children in the wrong room."""
+    if msg.has("each", "per room", "another", "other room", "second room", "more", "not") or re.search(
+        rf"\brooms? for (?:the |our |my )?{_CHILD}\b", msg.text
+    ):
+        return False
+
+    return _one_room(msg)
+
+
 def simple_rooms(msg: Message, people: int | None) -> list[dict] | None:
     """The room plan behind "one room" or "separate rooms" for a group of adults."""
     if not people or msg.has("each", "per room"):
         return None
 
-    counts = {
-        _number(count)
-        for count in re.findall(rf"(?<![\w.])({_COUNT}) (?:\w+ )?rooms?\b", _statements(msg))
-    }
-
-    if counts == {1} or (not counts and msg.has("same room", "share a room", "sharing a room")):
+    if _one_room(msg):
         return [{"count": 1, "adults": people}]
+
+    counts = _room_counts(msg)
 
     if counts == {people} or (not counts and msg.has("separate rooms", "own rooms", "a room each")):
         return [{"count": people, "adults": 1}]
@@ -1181,18 +1522,55 @@ def simple_rooms(msg: Message, people: int | None) -> list[dict] | None:
     return None
 
 
+_COUNTS_SOMETHING = re.compile(
+    rf"\s*-?\s*(?:{NOT_MONEY}|rooms?|months?|pax|guests?|friends?|"
+    rf"(?:of )?(?:{'|'.join([*MONTH_NAMES, *(m[:3] for m in MONTH_NAMES)])}))\b"
+)
+_CURRENCY_BEFORE = re.compile(r"(?:(?P<symbol>[$€£¥])|(?<!\w)(?P<word>[a-z]{3,})) ?$")
+_CURRENCY_AFTER = re.compile(r" ?(?:(?P<symbol>[$€£¥])|(?P<words>[^\W\d]+(?: [^\W\d]+){0,2}))")
+
+
+def _has_currency(before: str, after: str, msg: Message) -> bool:
+    """Whether a number has a currency right next to it."""
+    def is_currency(words: str) -> bool:
+        return words in CURRENCY_WORDS or words.upper() in msg.mentioned_currencies()
+
+    if match := _CURRENCY_AFTER.match(after):
+        words = (match["words"] or "").split()
+        if match["symbol"] or any(is_currency(" ".join(words[:n])) for n in range(1, len(words) + 1)):
+            return True
+
+    match = _CURRENCY_BEFORE.search(before)
+    return bool(match and (match["symbol"] or is_currency(match["word"])))
+
+
 def only_amount(msg: Message) -> float | None:
     """The one amount of money in the message: written with a "k" or next to a currency."""
     if msg.has(*ACCOMMODATION_WORDS):
         return None
 
-    amounts = set()
+    # with "4 adults, 1000 EUR" the 4 is near a currency too, so its own number comes first
+    own, near = set(), set()
 
     for match in re.finditer(r"(?<![\w.])(\d+(?:\.\d+)?) ?(k\b)?", msg.text):
-        near = msg.text[max(0, match.start() - 4):match.end() + 25]
-        if match[2] or re.search(r"[$€£¥]", near) or Message(near).mentioned_currencies():
-            amounts.add(float(match[1]) * (1000 if match[2] else 1))
+        before, after = msg.text[:match.start()], msg.text[match.end():]
 
+        if not match[2] and (_COUNTS_SOMETHING.match(after) or re.match(r"/\d", after)):
+            continue
+
+        # "1000-1500 EUR" is not one amount
+        if re.search(r"\dk? ?(?:-|–|—|to|or) ?[$€£¥]?$", before) and _has_currency(before, after, msg):
+            return None
+
+        value = float(match[1]) * (1000 if match[2] else 1)
+        around = before[-4:] + match[0] + after[:25]
+
+        if match[2] or _has_currency(before, after, msg):
+            own.add(value)
+        elif re.search(r"[$€£¥]", around) or Message(around).mentioned_currencies():
+            near.add(value)
+
+    amounts = own or near
     return amounts.pop() if len(amounts) == 1 else None
 
 
@@ -1436,6 +1814,67 @@ def question_mentioned(
     } - STOP_WORDS
 
     return bool(words & msg.words)
+
+
+# --- Questions about another place --------------------------------------------
+
+
+_WANTS_CHANGE = re.compile(
+    r"\binstead\b|\blet'?s\b|\b(?:switch|change|move)(?: it| this| (?:the|my|our) (?:trip|city|destination))? to\b"
+    r"|(?:'d|\bwould) rather (?:go|do|visit|have|be|see)\b"
+)
+
+# "I hear Rome is cheaper, is that true?" says something about Rome, not about the trip
+_HEARSAY = {"hear", "heard", "read", "told", "said", "says", "wonder", "wondering", "curious", "know", "think"}
+
+
+def asks_to_go(place: str, msg: Message) -> bool:
+    """Whether the message wants this place for the trip, and doesn't only ask about it."""
+    text = msg.text.replace("’", "'")
+
+    if _WANTS_CHANGE.search(text):
+        return True
+
+    name = re.escape(place.lower())
+
+    # "what about Rome?" and "can we go to Rome?", but not "can we go to Rome by train?"
+    if re.search(
+        rf"\b(?:what about|how about|(?:can|could|shall|should) (?:we|i|you) [\w ]{{0,20}}?)(?: ?to)? ?{name}"
+        r"(?:, [a-z ]+)?(?: then| please)?\s*(?:[?.!]|$)",
+        text
+    ):
+        return True
+
+    # "Make it Rome. Is it nice?" and "we're going to Rome, is it nice?"
+    for clause in re.findall(r"[^,;.!?]+[,;.!?]?", text):
+        words = re.findall(r"\w+", clause)
+        if (
+            len(words) > 1
+            and not clause.endswith("?")
+            and words[0] not in QUESTION_WORDS | {"in", "for", "about"}
+            and not set(words) & _HEARSAY
+            and re.search(rf"\b{name}\b", clause)
+        ):
+            return True
+
+    return False
+
+
+def only_asks_about_place(updates: dict, spec, msg: Message) -> bool:
+    """Whether the place in these updates is another one than the trip's, and only asked about."""
+    region, country = updates.get("region"), updates.get("country")
+
+    try:
+        same_country = not country or not spec.country or normalize_country(country) == spec.country
+    except ValueError:
+        return False  # merge explains what is wrong with it
+
+    same_region = not region or not spec.region or region.strip().lower() == spec.region.lower()
+
+    if same_country and same_region:
+        return False
+
+    return msg.is_question() and not any(asks_to_go(place, msg) for place in (region, country) if place)
 
 
 _NOT_A_PLACE = {

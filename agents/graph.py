@@ -1,5 +1,6 @@
 import operator
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import date
 from typing import Annotated, TypedDict
 
@@ -10,8 +11,8 @@ from langgraph.graph import END, START, StateGraph
 from agents.decide import Decision, decide
 from agents.extract import StructuredLLM, extract
 from agents.form_note import form_note
-from agents.grounding import CHILD_WORDS, FAMILY_WORDS, Message, bare_amount, tidy_extraction
-from agents.merge import MergeResult, merge
+from agents.grounding import FAMILY_WORDS, Message, bare_amount, stated_child_ages, tidy_extraction
+from agents.merge import MergeResult, Notes, answers_open_question, merge, only_gives_ages
 from agents.reply import FALLBACK, build_reply, confirmed_lead
 from agents.side_answer import answer_side_question
 from schemas.trip import Extraction, TripSpec
@@ -41,6 +42,8 @@ class ChatState(TypedDict, total=False):
     asked: list[str]
     # children were mentioned at some point, so "one room" isn't enough to fill the rooms
     children: bool
+    # agents/merge.py Notes: details that the form has no place for yet
+    notes: dict
     # for a confirmed trip: what to say before the hotels, and whether it was confirmed before
     lead: str
     was_confirmed: bool
@@ -62,6 +65,10 @@ def _spec(state: ChatState, key: str = "spec") -> TripSpec:
 
 def _dump(spec: TripSpec) -> dict:
     return spec.model_dump(mode="json")
+
+
+def _notes(state: ChatState) -> Notes:
+    return Notes(**state.get("notes") or {})
 
 
 def _user_message(state: ChatState) -> str:
@@ -100,6 +107,8 @@ def _next_asked(state: ChatState) -> list[str]:
 
 def _next_pending(state: ChatState) -> str | None:
     """Which field a bare amount in the next message would answer."""
+    if _notes(state).new_budget:
+        return None  # "5000 in total" answers our question about the trip budget
     if state["action"] == "confirm" and ACCOMMODATION in _next_asked(state):
         return BARE_ACCOMMODATION
     if ACCOMMODATION in state["fields"] and "budget_amount" not in state["fields"]:
@@ -116,6 +125,7 @@ def build_graph(
 ):
     async def extract_node(state: ChatState) -> dict:
         spec = _spec(state)
+        message = Message(_user_message(state))
         found = form_note(_user_message(state)) or await extract(
             llm,
             _user_message(state),
@@ -128,7 +138,10 @@ def build_graph(
             found = tidy_extraction(
                 found, _user_message(state), _pending(state), state.get("asked") or []
             )
-        words = Message(_user_message(state)).words
+            if answers_open_question(message, _notes(state), today()):
+                found = found.model_copy(update={"message_type": "trip_info"})
+            if only_gives_ages(_notes(state), message, state.get("asked") or [], spec.party_size):
+                found = Extraction(message_type="trip_info")
         return {
             "spec": _dump(spec),
             "prev_spec": _dump(spec),
@@ -140,7 +153,10 @@ def build_graph(
             "side_answer": None,
             "fields": [],
             "shown_reply": None,
-            "children": state.get("children", False) or bool(words & (CHILD_WORDS | FAMILY_WORDS)),
+            "children": not message.says_no_children and (
+                state.get("children", False) or message.mentions_children()
+                or bool(message.words & FAMILY_WORDS) or bool(stated_child_ages(message))
+            ),
             "lead": "",
             "was_confirmed": state.get("confirmed", False),
         }
@@ -161,9 +177,11 @@ def build_graph(
             pending=_pending(state),
             asked=state.get("asked") or [],
             children=state["children"],
+            notes=_notes(state),
         )
         return {
             "spec": _dump(result.spec),
+            "notes": asdict(result.notes),
             "rejected": result.rejected,
             "conflicts": result.conflicts,
             "side_question": result.side_question,
