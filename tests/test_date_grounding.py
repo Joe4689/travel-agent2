@@ -48,9 +48,12 @@ def test_short_answer_with_only_the_day_is_kept():
     assert run("the 10th", start_date="2026-12-10").spec.start_date == date(2026, 12, 10)
 
 
-@pytest.mark.parametrize("message", ["tomorrow", "next weekend", "over Christmas"])
-def test_relative_dates_are_still_accepted(message):
-    assert run(message, start_date="2026-12-24").spec.start_date == date(2026, 12, 24)
+@pytest.mark.parametrize(("message", "start"), [
+    ("tomorrow", date(2026, 11, 22)), ("next weekend", date(2026, 11, 28)), ("over Christmas", None),
+])
+def test_relative_dates_do_not_let_any_date_through(message, start):
+    # TODAY is a Saturday; the model's 24 December fits none of these
+    assert run(message, start_date="2026-12-24").spec.start_date == start
 
 
 def test_the_day_must_be_in_a_month_the_message_names():

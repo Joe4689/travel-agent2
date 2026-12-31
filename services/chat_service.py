@@ -460,6 +460,7 @@ class ChatService:
 
         spec = TripSpec(**state["spec"])
         confirmed = bool(state.get("confirmed"))
+        child_ages = (state.get("notes") or {}).get("child_ages", [])
         reply = state["reply"]
         hotels = []
 
@@ -468,7 +469,7 @@ class ChatService:
             missing = spec.missing_for_hotels()
 
             if state["action"] == "redirect" and missing:
-                reply += f" {hotel_question(missing, spec.country, first=False)}"
+                reply += f" {hotel_question(missing, spec.country, first=False, child_ages=child_ages)}"
 
             return ChatResponse(
                 reply=reply,
@@ -487,7 +488,8 @@ class ChatService:
                 reply = hotel_question(
                     missing,
                     spec.country,
-                    first=not state["was_confirmed"]
+                    first=not state["was_confirmed"],
+                    child_ages=child_ages
                 )
 
             else:

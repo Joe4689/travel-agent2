@@ -1,9 +1,11 @@
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
 from agents.decide import Decision
 from agents.grounding import is_unsure
+from agents.merge import AGES_KNOWN, ages_known
 from schemas.country import NATIONALITY_ALIASES, normalize_country
 from schemas.trip import RoomOccupancy, TripSpec
 from schemas.trip import field_label as label
@@ -366,9 +368,12 @@ def ask_for(
     return text
 
 
-def hotel_question(fields: list[str], country: str | None, first: bool = True) -> str:
+def hotel_question(
+    fields: list[str], country: str | None, first: bool = True, child_ages: Sequence[int] = ()
+) -> str:
     """Ask a confirmed trip for everything the hotel search still needs."""
     confirmed = "Trip confirmed. " if first else ""
+    known = f" {ages_known(child_ages)}." if child_ages and "rooms" in fields else ""
 
     if len(fields) == 1:
         text = (
@@ -376,10 +381,12 @@ def hotel_question(fields: list[str], country: str | None, first: bool = True) -
             if fields[0] == "region"
             else QUESTIONS[fields[0]]
         )
-        return f"{confirmed}Before I search for hotels: {text}"
+        return f"{confirmed}Before I search for hotels: {text}{known}"
+
+    phrases = [PHRASES[f].split(" (")[0] if f == "rooms" and known else PHRASES[f] for f in fields]
 
     return (
-        f"{confirmed}To search for hotels, I still need to know {listed([PHRASES[f] for f in fields])}. "
+        f"{confirmed}To search for hotels, I still need to know {listed(phrases)}.{known} "
         "You can send it all in one message."
     )
 
@@ -432,6 +439,10 @@ def greeting_line(message: str) -> str | None:
     return None
 
 
+def scope_words(spec: TripSpec) -> str:
+    return "per person" if spec.budget_scope == "per_person" else "in total"
+
+
 def change_note(
     before: TripSpec,
     after: TripSpec
@@ -452,6 +463,12 @@ def change_note(
                 changes.append(
                     f"{describe_nationality(old)} "
                     f"-> {describe_nationality(new)}"
+                )
+
+            elif name == "budget_amount" and before.budget_scope != after.budget_scope:
+                changes.append(
+                    f"{label(name)} "
+                    f"{show_value(old)} {scope_words(before)} -> {show_value(new)} {scope_words(after)}"
                 )
 
             else:
@@ -514,17 +531,11 @@ def describe(spec: TripSpec) -> dict[str, str]:
 
     # Total trip budget
     if spec.budget_amount:
-        scope = (
-            "per person"
-            if spec.budget_scope == "per_person"
-            else "in total"
-        )
-
         parts["budget_amount"] = (
             (
                 f"{show_number(spec.budget_amount)} "
                 f"{spec.budget_currency or ''} "
-                f"{scope}"
+                f"{scope_words(spec)}"
             ).replace("  ", " ")
         )
 
@@ -665,6 +676,13 @@ def build_reply(
             if any(getattr(before, name) is not None for name in EXAMPLES)
             else f"Sure! {opener}"
         )
+
+    # that note already asks who sleeps where, and asking for the ages again would contradict it
+    if decision.rejected.get("rooms", "").startswith(AGES_KNOWN):
+        asked = [name for name in asked if name != "rooms"]
+
+    # what was wrong with a detail is said already, such as "Moving the trip to July 2027."
+    unclear = [name for name in unclear if name not in decision.rejected]
 
     questions = [ask_for(asked, counts, unclear, opener, decision.spec.region)] if asked else []
 
